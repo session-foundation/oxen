@@ -17,7 +17,7 @@
 // `utils/local-devnet/service_node_network.py`
 namespace cryptonote::config::localdev {
 
-inline constexpr auto TARGET_BLOCK_TIME = 5s;
+inline constexpr auto TARGET_BLOCK_TIME = 2s;
 
 inline constexpr network_config config{
         .NETWORK_TYPE = network_type::LOCALDEV,
@@ -38,18 +38,24 @@ inline constexpr network_config config{
         .GOVERNANCE_REWARD_INTERVAL = mainnet::config.GOVERNANCE_REWARD_INTERVAL,
         .GOVERNANCE_WALLET_ADDRESS = devnet::config.GOVERNANCE_WALLET_ADDRESS,
         .UPTIME_PROOF_TOLERANCE = mainnet::config.UPTIME_PROOF_TOLERANCE,
-        .UPTIME_PROOF_STARTUP_DELAY = mainnet::config.UPTIME_PROOF_STARTUP_DELAY,
-        .UPTIME_PROOF_CHECK_INTERVAL = mainnet::config.UPTIME_PROOF_CHECK_INTERVAL,
-        .UPTIME_PROOF_FREQUENCY = testnet::config.UPTIME_PROOF_FREQUENCY,
-        .UPTIME_PROOF_VALIDITY = testnet::config.UPTIME_PROOF_VALIDITY,
+        // Proofs frequent enough for a quorum to see a stopped node within a test run
+        .UPTIME_PROOF_STARTUP_DELAY = 5s,
+        .UPTIME_PROOF_CHECK_INTERVAL = 5s,
+        .UPTIME_PROOF_FREQUENCY = 15s,
+        .UPTIME_PROOF_VALIDITY = 35s,
         .MAX_DEACTIVATE_PER_BLOCK = testnet::config.MAX_DEACTIVATE_PER_BLOCK,
         .HAVE_STORAGE_SERVER = false,
         .HAVE_SESSION_ROUTER = false,
         .HAVE_LOKINET = false,
         .TARGET_BLOCK_TIME = TARGET_BLOCK_TIME,
-        .PULSE_STAGE_TIMEOUT = 3s,
+        // With a quorum member silent, the handshake and bitset stages each wait a full stage
+        // timeout, so a round must leave time after two of them for the template and the rest.  The
+        // round may run longer than the block time: the next block's round 0 is scheduled from this
+        // block's timestamp.  The start adjustment must stay below the block time, so that the
+        // soonest a block can start is after the last one.
+        .PULSE_STAGE_TIMEOUT = 1s,
         .PULSE_ROUND_TIMEOUT = 4s,
-        .PULSE_MAX_START_ADJUSTMENT = 4s,
+        .PULSE_MAX_START_ADJUSTMENT = 1s,
         .PULSE_NETWORK_MINIMUM = testnet::config.PULSE_NETWORK_MINIMUM,
         .BATCHING_INTERVAL = testnet::config.BATCHING_INTERVAL,
         .MIN_BATCH_PAYMENT_AMOUNT = mainnet::config.MIN_BATCH_PAYMENT_AMOUNT,
@@ -60,8 +66,8 @@ inline constexpr network_config config{
         // unlock is confirmed by the nodes, the node can immediately exit the
         // network.
         .UNLOCK_DURATION = 0 * TARGET_BLOCK_TIME,
-        .HARDFORK_DEREGISTRATION_GRACE_PERIOD =
-                mainnet::config.HARDFORK_DEREGISTRATION_GRACE_PERIOD,
+        // Short enough that a quorum can deregister a node within a test run after a hard fork
+        .HARDFORK_DEREGISTRATION_GRACE_PERIOD = devnet::config.HARDFORK_DEREGISTRATION_GRACE_PERIOD,
         .HISTORY_ARCHIVE_INTERVAL = mainnet::config.HISTORY_ARCHIVE_INTERVAL,
         .HISTORY_ARCHIVE_KEEP_WINDOW = mainnet::config.HISTORY_ARCHIVE_KEEP_WINDOW,
         .HISTORY_RECENT_KEEP_WINDOW = mainnet::config.HISTORY_RECENT_KEEP_WINDOW,
@@ -74,6 +80,10 @@ inline constexpr network_config config{
         .ETHEREUM_CHAIN_ID = 31337,
         .ETHEREUM_REWARDS_CONTRACT = "0x5FC8d32690cc91D4c39d9d3abcBD16989F875707"sv,
         .ETHEREUM_POOL_CONTRACT = "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0"sv,
+        .ETHEREUM_SESH_TOKEN = "0x5FbDB2315678afecb367f032d93F642f64180aa3"sv,
+        // The local devnet's fake FOLD: the first contract that the devnet's account 9
+        // (0xa0Ee7A142d267C1f36714E4a8F75612F20a79720, which does nothing else) deploys
+        .ETHEREUM_FOLD_TOKEN = "0x700b6A60ce7EaaEA56F065753d8dcB9653dbAD35"sv,
         // Set the reward rate, polled from the smart contract to be sampled
         // very frequently because everything is running locally.
         // This is needed for tests because we are running Pulse nodes

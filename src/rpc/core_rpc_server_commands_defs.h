@@ -276,6 +276,28 @@ struct GET_HEIGHT : PUBLIC, LEGACY, NO_ARGS {
 ///         be a primary wallet address, wallet subaddress, or a plain public key.
 ///       - `backup_owner` -- an optional backup owner who also has permission to edit the
 ///         record.
+///     - For an L2 event transaction, `type` names the event and the other keys are its fields.
+///       Every one has `l2_height`, the height of the L2 block that the event is from; the others
+///       are, for each `type`:
+///       - `ethereum_new_service_node_v2`: `service_node_pubkey`, `bls_pubkey` (BN254), `signature`
+///         (Ed25519), `fee` (in hundredths of a percent) and `contributors` (each with `address`,
+///         `beneficiary` and `amount`, a "0x" quantity).
+///       - `ethereum_new_service_node_v3`: as `ethereum_new_service_node_v2`, but with
+///         `bls381_pubkey` (the node's BLS12-381 pubkey) in place of `bls_pubkey`, and with
+///         `staking_token`, the address of the token that the node is staked in.
+///       - `ethereum_service_node_exit_request`: `bls_pubkey`.
+///       - `ethereum_service_node_exit_request_v2`: `service_node_pubkey`.
+///       - `ethereum_service_node_exit`: `bls_pubkey`, `returned_amount` (a "0x" quantity).
+///       - `ethereum_service_node_exit_v2`: `service_node_pubkey`, `returned_amount` (a "0x"
+///         quantity).
+///       - `ethereum_staking_requirement_update`: `staking_requirement`.
+///       - `ethereum_service_node_purge`: `bls_pubkey`.
+///       - `ethereum_service_node_purge_v2`: `service_node_pubkey`.
+///       - `ethereum_bls381_pubkeys_loaded`: `bls381_pubkeys`, a list of the loaded keys, each
+///         with `service_node_pubkey` and `bls381_pubkey`.
+///       - `ethereum_bls381_activated`: `total_nodes`, the number of nodes in the contract when it
+///         switched to BLS12-381 keys.
+///       - `ethereum_pool_rate_vote`: `token`, `rate` (a "0x" quantity).
 ///   - `stake_amount` -- Set to the calculated transaction stake amount (only applicable if the
 ///     transaction is a service node registration or stake).
 /// - `mempool_key_images` -- dict of spent key images of mempool transactions.  Only included
@@ -512,6 +534,8 @@ struct MINING_STATUS : LEGACY, NO_ARGS {
 /// - `l2_tracker_height` -- The current L2 height known by this node's L2 tracker.  Omitted if this
 ///   node does not have an L2 tracker.
 /// - `target_height` -- The height of the next block in the chain.
+/// - `bls381_active` -- true once this node has confirmed the rewards contract's switch to
+///   BLS12-381 signatures.
 /// - `history` -- How many of the most recent blocks this node keeps in full (their bodies and
 ///   transactions, and the service node state and checkpoints of their heights), as set with
 ///   `--history`; 0 if it keeps all of them.
@@ -711,6 +735,25 @@ struct GET_BLOCK_HASH : PUBLIC {
 ///   - `miner_tx_hash` -- The TX hash of the miner transaction
 ///   - `tx_hashes` -- The TX hashes of all non-coinbase transactions (requires `get_tx_hashes`)
 ///   - `service_node_winner` -- Service node that received a reward for this block
+///   - `l2_rates` -- From HF23: the pool rate of each reward currency in this block, as an object
+///     keyed by the currency's token address, with the rate in the currency's atomic units as a
+///     "0x"-prefixed hex string.  A currency whose rate is 0 is left out, so a block in which every
+///     rate is 0 gives `{}`.  (Before HF23 the block instead has `l2_reward`.)
+///   - `l2_votes` -- From HF21: the block's votes on the L2 events pending confirmation, one dict
+///     per event in the order the block votes on them, each with:
+///     - `vote` -- true to confirm the event, false to deny it.
+///     - `txid` -- the transaction carrying the event.
+///     - `type` -- the kind of event, as get_transactions gives it for that transaction (e.g.
+///       `ethereum_service_node_exit`); left out if the transaction can't be read.
+///   - `l2_rate_votes` -- From HF23: the block's votes on the pending pool rate votes, one dict per
+///     pool rate vote in the order the block votes on them, each with:
+///     - `vote` -- true for yes, false for no.
+///     - `txid` -- the transaction that proposed the rate.
+///     - `token` -- the currency's token address.
+///     - `rate` -- the proposed rate, as a "0x"-prefixed hex string.
+///
+///   `vote` is always given.  The other keys come from the state of the block's parent, which a
+///   node only keeps for the most recent blocks: for an older block every entry has only `vote`.
 ///
 /// Example input:
 /// ```json
@@ -1757,7 +1800,6 @@ void to_json(nlohmann::json& j, const GET_QUORUM_STATE::quorum_for_height& q);
 /// RPC: service_node/get_service_node_registration_cmd_raw
 ///
 /// Generates a signed service node registration command for use in the operator's Oxen wallet.
-/// This endpoint is primarily for internal use by the `oxend prepare_registration` command.
 ///
 /// Inputs:
 ///
@@ -1811,6 +1853,8 @@ struct GET_SERVICE_NODE_REGISTRATION_CMD : RPC_COMMAND {
 /// - `service_node_ed25519_pubkey` -- The daemon's ed25519 auxiliary public key.
 /// - `service_node_x25519_pubkey` -- The daemon's x25519 auxiliary public key.
 /// - `service_node_bls_pubkey` -- The daemon's BLS auxiliary public key.  Will be omitted if not
+///   running as a service node.
+/// - `service_node_bls381_pubkey` -- The daemon's BLS12-381 public key.  Will be omitted if not
 ///   running as a service node.
 /// - `is_service_node` -- true/false indicating whether this daemon is configured and running in
 ///   service node mode.
@@ -1976,11 +2020,11 @@ struct GET_SERVICE_PRIVKEYS : NO_ARGS {
 ///     server (as received in the last uptime proof).  Omitted if we have never received a proof.
 ///   - `contributors` -- Array of contributors, contributing to this Service Node.  Each element is
 ///     a dict containing:
-///     - `amount` -- The total amount of OXEN staked by this contributor into
-///       this Service Node.
-///     - `reserved` -- The amount of OXEN reserved by this contributor for this Service Node; this
-///       field will be included only if the contributor has unfilled, reserved space in the
-///       service node.
+///     - `amount` -- The total amount staked by this contributor into this Service Node, in atomic
+///       units, as a "0x"-prefixed hex string (as every 128-bit amount is).
+///     - `reserved` -- The amount reserved by this contributor for this Service Node, as a hex
+///       string like `amount`; this field will be included only if the contributor has unfilled,
+///       reserved space in the service node.
 ///     - `address` -- The wallet address of this contributor to which rewards are sent and from
 ///       which contributions were made.
 ///     - `locked_contributions` -- Array of contributions from this contributor; this field
@@ -1989,25 +2033,26 @@ struct GET_SERVICE_PRIVKEYS : NO_ARGS {
 ///       - `key_image` -- The contribution's key image which is locked on the network.
 ///       - `key_image_pub_key` -- The contribution's key image, public key component.
 ///       - `amount` -- The amount of OXEN that is locked in this contribution.
-///   - `total_contributed` -- The total amount of OXEN contributed to this Service Node.
-///   - `total_reserved` -- The total amount of OXEN contributed or reserved for this Service Node.
-///     Only included in the response if there are still unfilled reservations (i.e. if it is
-///     greater than total_contributed).
-///   - `staking_requirement` -- The total OXEN staking requirement in that is/was required to be
-///     contributed for this Service Node.
-///   - `portions_for_operator` -- The operator fee to take from the service node reward, as a
-///     fraction of 18446744073709551612 (2^64 - 4) (that is, this number corresponds to 100%).
-///     Note that some JSON parsers may silently change this value while parsing as typical values
-///     do not fit into a double without loss of precision.
+///   - `total_contributed` -- The total amount contributed to this Service Node, in atomic units,
+///     as a "0x"-prefixed hex string.
+///   - `total_reserved` -- The total amount contributed or reserved for this Service Node, as a hex
+///     string like `total_contributed`.  Only included in the response if there are still unfilled
+///     reservations (i.e. if it is greater than total_contributed).
+///   - `staking_requirement` -- The total staking requirement that is/was required to be
+///     contributed for this Service Node, as a hex string like `total_contributed`.
+///   - `staking_token` -- The address of the token that the node is staked in, as a "0x"-prefixed
+///     hex string: SESH's for a node registered before HF23 or through the SESH lane, the new
+///     token's (FOLD) for one registered in it.
 ///   - `operator_fee` -- The operator fee expressed in millionths (and rounded to the nearest
 ///     integer value).  That is, 1000000 corresponds to a 100% fee, 34567 corresponds to a
-///     3.4567% fee.  Note that this number is for human consumption; the actual value that
-///     matters for the blockchain is the precise `portions_for_operator` value.
+///     3.4567% fee.  Before HF23 the fee is stored in portions of 2^64 - 4, which this rounds;
+///     from HF23 it is a whole number of basis points, and this is exactly 100 times that.
 ///   - `swarm_id` -- The numeric identifier of the Service Node's current swarm.  Note that
 ///     returned values can exceed the precision available in a double value, which can result in
 ///     (changed) incorrect values by some JSON parsers.  Consider using `swarm` instead if you
 ///     are not sure your JSON parser supports 64-bit values.
-///   - `swarm` -- The swarm id, expressed in hexadecimal, such as `"f4ffffffffffffff"`.
+///   - `swarm` -- The swarm id, expressed in hexadecimal with a `0x` prefix, such as
+///     `"0xf4ffffffffffffff"`.
 ///   - `operator_address` -- The wallet address of the Service Node operator.
 ///   - `public_ip` -- The public ip address of the service node; omitted if we have not yet
 ///     received a network proof containing this information from the service node.
@@ -2022,6 +2067,15 @@ struct GET_SERVICE_PRIVKEYS : NO_ARGS {
 ///     the `service_node_pubkey`.
 ///   - `pubkey_x25519` -- The service node's x25519 public key for auxiliary services (mainly
 ///     used for `quorumnet_port` and the `storage_lmq_port` OxenMQ encrypted connections).
+///   - `pubkey_bls381` -- The service node's BLS12-381 public key: the key that the rewards
+///     contract has for the node, once oxend has recorded it (from the contract's loading of the
+///     keys of existing nodes, or from the registration of a new node), and otherwise the key from
+///     its last uptime proof.  Omitted if the node has neither.
+///   - `pubkey_bls381_uncompressed` -- The same key as its 96-byte X || Y coordinates, the form in
+///     which the rewards contract holds it.
+///   - `pubkey_bls381_proofonly` -- Set to `true` when `pubkey_bls381` is the key from the node's
+///     last uptime proof because no key from the rewards contract has been recorded for it.
+///     Omitted otherwise.
 ///   - `last_uptime_proof` -- The last time we received an uptime proof for this service node from
 ///     the network, in unix epoch time.  0 if we have never received one.
 ///   - `storage_server_reachable` -- True if this storage server is currently passing tests for the
@@ -2105,6 +2159,29 @@ struct GET_SERVICE_NODES : PUBLIC {
     } request;
 };
 
+/// RPC: service_node/get_all_uptime_proofs
+///
+/// Retrieves the latest uptime proof of every service node exactly as this daemon received it, so
+/// that the proofs, and the keys and signatures they carry, can be verified offline (such as with
+/// `oxen-bls --verify-bls-proofs-file`).  This is only available from a daemon started with
+/// `--keep-uptime-proofs`; any other daemon returns an error.
+///
+/// Inputs: none.
+///
+/// Outputs:
+/// - `status` -- generic RPC error code; "OK" means the request was successful.
+/// - `proofs` -- list of the latest proofs of the registered, fully funded service nodes and of the
+///   recently removed ones.  The recently removed nodes are included because they are still in the
+///   rewards contract until they exit, and the contract can only switch to BLS12-381 keys once it
+///   has a key for every node it holds, which these proofs are the source of.  A node is missing
+///   from the list until this daemon, running with `--keep-uptime-proofs`, receives a proof from
+///   it.  Each element is a dict containing:
+///   - `pubkey_ed25519` -- the service node's Ed25519 public key.
+///   - `pubkey_bls381` -- the service node's BLS12-381 public key, as given in the proof.  Omitted
+///     if the proof does not include one.
+///   - `proof` -- the bt-encoded proof.
+///   - `ed_sig` -- the Ed25519 signature sent alongside the proof.  Omitted from hard fork 23 on,
+///     when proofs are sent without one.
 struct GET_ALL_UPTIME_PROOFS : PUBLIC, NO_ARGS {
     static constexpr auto names() { return NAMES("get_all_uptime_proofs"); }
 };
@@ -2147,16 +2224,24 @@ struct GET_SERVICE_NODE_STATUS : NO_ARGS {
 ///   confirmed by the network.
 ///
 /// Outputs:
-/// - `registrations` -- array of unconfirmed registration events.  Once confirmed, these
-///   will become new active Oxen service nodes.  Each element is a dict containing fields:
+/// - `registrations` -- array of unconfirmed registration events, staked in SESH or (from HF23) in
+///   the new token.  Once confirmed, these will become new active Oxen service nodes.  Each element
+///   is a dict containing fields:
 ///   - `sn_pubkey` -- the service node pubkey of the registration.
-///   - `bls_pubkey` -- the BLS pubkey of the registration.
+///   - `staking_token` -- the address of the token that the node is staked in (SESH's, or the new
+///     token's), as a "0x"-prefixed hex string.
+///   - `bls_pubkey` -- the BN254 pubkey of a registration with a BN254 key.
+///   - `bls381_pubkey` -- the BLS12-381 pubkey of a registration with a BLS12-381 key, which the
+///     rewards contract emits instead once it has switched to BLS12-381 keys.
 ///   - `signature` -- the Oxen Ed25519 signature (i.e. signed by the sn_pubkey) of the
 ///     registration.  (Note that this is note the same as the BLS signature, which is verified in
 ///     the contract and not observed by the Oxen chain).
 ///   - `fee` -- the service node fee, as a floating point percentage.  (E.g. 12.34 = 12.34% fee).
+///     In the response to a bt-encoded request, which has no fractional numbers, it is instead an
+///     integer in 10000ths (e.g. 1234 = 12.34% fee).
 ///   - `contributors` -- array of contributor info; each is a dict containing `address`,
-///     `beneficiary` and `amount`.  The *first* element of this array is the service node operator.
+///     `beneficiary` and `amount` (in atomic units, as a "0x"-prefixed hex string).  The *first*
+///     element of this array is the service node operator.
 ///   - SN info (see below), but note that having SN info is unusual/erroneous as a NewServiceNode
 ///     should not normally be submitted while there is still a registered or un-exited SN.
 ///   - common fields (see below)
@@ -2164,15 +2249,18 @@ struct GET_SERVICE_NODE_STATUS : NO_ARGS {
 /// - `unlocks` -- array of mined but not yet confirmed exit requests.  Once confirmed, these
 ///   will initiate the unlock timer after which the service node leaves active duty and can be
 ///   redeemed.  Fields:
-///   - `bls_pubkey` -- BLS pubkey of the node to start unlocking
+///   - `bls_pubkey` -- BLS pubkey of the node to start unlocking; for an exit request from after
+///     the rewards contract's switch to BLS12-381 keys, `sn_pubkey` is given instead.
 ///   - SN info (see below)
 ///   - common fields (see below)
 ///
 /// - `exits`, `liquidations` -- array of exits and liquidations, respectively, arriving from the L2
 ///   communicating service nodes that have been removed from the contract.  Once confirmed, these
 ///   also remove and unlock contributors' stakes.  Each element contains fields:
-///   - `bls_pubkey` -- BLS pubkey of the node removed from the smart contract
-///   - `returned_amount` -- amount of SESH that is returned to contributors.  For normal unlocks
+///   - `bls_pubkey` -- BLS pubkey of the node removed from the smart contract; for an exit from
+///     after the rewards contract's switch to BLS12-381 keys, `sn_pubkey` is given instead.
+///   - `returned_amount` -- amount that is returned to contributors, in atomic units of the node's
+///     stake, as a "0x"-prefixed hex string.  For normal unlocks
 ///     (i.e. nodes that completed an unlock without getting deregistered) this is the full service
 ///     node stake; for deregistrations this will have a small penalty removed (which is incurred by
 ///     the operator in the returned stakes).
@@ -2184,8 +2272,30 @@ struct GET_SERVICE_NODE_STATUS : NO_ARGS {
 ///   are typically only the result of some adverse network event (such as an L2 rollback) and serve
 ///   to let oxend sync the network state with what exists in the contract.  Each element contains
 ///   fields:
-///   - `bls_pubkey` -- the BLS pubkey that exists in oxend, but not in the contract.
+///   - `bls_pubkey` -- the BLS pubkey that exists in oxend, but not in the contract; from hard fork
+///     23, purges name the node by `sn_pubkey` instead.
 ///   - SN info (see below)
+///   - common fields (see below)
+///
+/// - `bls381_pubkeys_loaded` -- array of the loadings of service nodes' BLS12-381 pubkeys into the
+///   rewards contract, which oxend records for the registered and recently removed nodes that they
+///   name.  Each element contains fields:
+///   - `pubkeys` -- the loaded keys, each a dict of `service_node_pubkey` and `bls381_pubkey`.
+///   - common fields (see below)
+///
+/// - `bls381_activations` -- array of the rewards contract's switch from BN254 to BLS12-381 keys
+///   (and of repeats of the event after the switch).  Each element contains fields:
+///   - `total_nodes` -- the number of nodes in the contract when it emitted the event.
+///   - `all_have_bls381_pubkeys` -- true if every registered service node has a recorded BLS12-381
+///     pubkey, which is required for the switch to be confirmed.
+///   - common fields (see below)
+///
+/// - `pool_rate_votes` -- array of pool rate votes (from HF23) in the mempool, each a block
+///   producer's proposal that a currency's reward rate change.  Once in a block, a proposal is
+///   voted on by `get_pool_rate_votes`' rule (with its `pass_margin`) rather than this one, which
+///   is what `required` goes by for these.  Each element contains fields:
+///   - `token` -- the currency's token address.
+///   - `rate` -- the proposed reward per block, in the token's atomic units, as a "0x" quantity.
 ///   - common fields (see below)
 ///
 /// - `staking_requirement_updates` -- array of staking requirement changes; these are emitted in
@@ -2193,16 +2303,14 @@ struct GET_SERVICE_NODE_STATUS : NO_ARGS {
 ///   this non-empty at all, and rarer still to see multiple events in it.  Each element contains
 ///   fields:
 ///   - `new_staking_requirement` -- the new staking requirement, in atomic SESH.
-///   - `current_staking_requirement` -- the current oxen chain staking requirement (at the time of
-///     the rpc call), in atomic SESH.
 ///   - common fields (see below)
 ///
-/// - SN info fields, included for events including a BLS public key (basically everything except
-///   staking requirement update events), will attempt a lookup of the public key in the registered
-///   and recently removed oxen service node lists.  If a registered node is found then a key
-///   `registered` is included with a value set to the same info as returned by `get_service_nodes`.
-///   If a matching recently removed node is found then `recently_removed` will be set to a dict
-///   containing fields:
+/// - SN info fields, included for events that name a service node (basically everything except
+///   staking requirement updates and the BLS12-381 key loadings and activations), will attempt a
+///   lookup of the node in the registered and recently removed oxen service node lists.  If a
+///   registered node is found then a key `registered` is included with a value set to the same info
+///   as returned by `get_service_nodes`. If a matching recently removed node is found then
+///   `recently_removed` will be set to a dict containing fields:
 ///   - `height` -- the (Oxen) height at which the service node left registered status.
 ///   - `liquidation_height` -- the (Oxen) height at which the Oxen network will begin allowing
 ///     liquidation signatures (to allow liquidation via the smart contract).
@@ -2214,26 +2322,36 @@ struct GET_SERVICE_NODE_STATUS : NO_ARGS {
 ///
 /// - Common fields included in all of the above entries:
 ///   - `chain_id` -- the ethereum chain ID of the L2 network from which this pending state chain
-///     arrived.
+///     arrived.  Only the events from before the rewards contract's switch to BLS12-381 keys carry
+///     it; it is omitted for the others.
 ///   - `l2_height` -- the height on the L2 network which contained this state change.
 ///   - `height` -- the Oxen chain height when this transaction was first mined.  Will be 0 if
 ///     this event is a mempool event (for `include_mempool` requests).
 ///   - `confirmations` -- the number of confirmation vote points.  The block being included in or
 ///     voted on by a primary pulse quorum = 1.0 votes; the first backup quorum = 0.5 votes, the Nth
 ///     backup quorum = 1.0 / (N+1) votes.
-///   - `denial` -- the number of denial vote points received, with the same weight calculations as
+///   - `denials` -- the number of denial vote points received, with the same weight calculations as
 ///     confirmations.
 ///   - `required` -- the number of additional required confirmations for this event to be accepted
 ///     by the network, assuming no additional denials.  Rounding this up to the next integer is the
 ///     expected number of blocks for the event to take effect, assuming no disagreement and the
 ///     network is fully functional.
 ///
-///     In order to be confirmed an event requires both a 2/3 confirmation majority of vote points
-///     *and* a difference of at least 5 points between the confirmations and denials vote points.
-///     For instance, 5 confirmations and 0 denials is the typical everything-working-properly
-///     outcome.  With backup pulse quorums and some denials, you could however have a still
-///     unresolved event with +7.375, -3.5 votes that would require an additional 1.125 confirmation
-///     votes before reaching the acceptance conditions.
+/// - `pass_margin` -- how far an event's `confirmations` must outnumber its `denials` for it to be
+///   confirmed, in the same vote points.
+///
+/// An event is confirmed in the block in which its `confirmations` reach both `denials` +
+/// `pass_margin` and twice its `denials` (a 2/3 majority), and denied in the block in which its
+/// `denials` reach both `confirmations` + `pass_margin` and twice its `confirmations`.  One that is
+/// neither by its 30th block after `height` is denied.  For instance, 5 confirmations and 0 denials
+/// is the typical everything-working-properly outcome.  With backup pulse quorums and some denials,
+/// you could however have a still unresolved event with +7.375, -3.5 votes that would require an
+/// additional 1.125 confirmation votes before reaching the acceptance conditions.
+///
+/// - `full_vote` -- only in the response to a bt-encoded request, which has no fractional numbers:
+///   its vote values (`confirmations`, `denials`, `required` and `pass_margin`) are then integer
+///   vote weights rather than votes, and this is the weight of one whole vote, which divides them
+///   into votes.
 ///
 struct GET_PENDING_EVENTS : PUBLIC {
     static constexpr auto names() { return NAMES("get_pending_events"); }
@@ -2256,26 +2374,63 @@ struct GET_PENDING_EVENTS : PUBLIC {
 /// Outputs:
 ///  - `balances` -- an array of objects containing the reward metadata for the associated addresses
 ///    in the same order as specified in the input `addresses`, irrespective of if the wallet exists
-///    or not. Each object contains the following fields:
-///    - `address` -- the address of the wallet this object is for. This matches 1:1 with the given
-///    requested addresses in input. If no addresses were specified then all addresses are returned
-///    and this field identifies said address it's describing.
-///    - `amount` -- the total amount of claimable tokens for the given address. This includes the
-///    earnt rewards as well as unlocked stakes that are available to be claimed.
-///    - `found` -- flag that indicates if the address has ever participated in the network. When
-///    false, all rewards metadata values will be 0.
-///    - `lifetime_liquidated_stakes` -- the total amount of tokens in the lifetime of the network
-///    that have been liquidated from the stakes for this address.
-///    - `lifetime_locked_stakes` -- the total amount of tokens in the lifetime of the network that
-///    has been staked into nodes for this address.
-///    - `lifetime_rewards` -- the total amount of tokens in the lifetime of the network that has
-///    been earnt from staking into nodes for this address.
-///    - `lifetime_unlocked_stakes` -- the total amount of tokens in the lifetime of the network
-///    that has been unlocked from the nodes this address has staked into.
-///    - `locked_stakes` -- the amount of tokens currently locked into nodes on the network. This is
-///    defined as `lifetime locked - lifetime unlocked`.
-///    - `timelocked_stakes` -- the amount of tokens that have been unstaked from nodes but cannot
-//     be claimed until the time lock on those individual stakes have been unlocked.
+///    or not.  Each object contains `address` -- the address of the wallet this object is for (if
+///    no addresses were specified then all addresses are returned, and this field identifies which
+///    one it describes) -- and `found`, which indicates if the address has ever participated in the
+///    network (when false, its values are all zero).  The rest depends on the kind of address:
+///    - An Ethereum address has `amounts`: a dict of its values in each reward currency in which it
+///      has any, keyed by the currency's token address (written as the RPC writes token addresses
+///      everywhere else, such as a service node's `staking_token`); a currency that isn't there is
+///      all zero for this address.  Each value is a dict of (all in atomic units of that token, as
+///      "0x"-prefixed hex strings):
+///      - `claimable` -- the total amount of the token that the address can claim: the earnt
+///      rewards
+///        as well as unlocked stakes.
+///      - `lifetime_locked_stakes` -- the total amount of the token in the lifetime of the network
+///        that has been staked into nodes for this address.
+///      - `lifetime_unlocked_stakes` -- the total amount of the token in the lifetime of the
+///      network
+///        that has been unlocked from the nodes this address has staked into.
+///      - `lifetime_rewards` -- the total amount of the token in the lifetime of the network that
+///        has been earnt from staking into nodes for this address.
+///      - `lifetime_liquidated_stakes` -- the total amount of the token in the lifetime of the
+///        network that has been liquidated from the stakes for this address.
+///      - `locked_stakes` -- the amount of the token currently locked into nodes on the network
+///        (including `timelocked_stakes`): `lifetime locked - lifetime unlocked - lifetime
+///        liquidated`.
+///      - `timelocked_stakes` -- the amount of the token that has been unstaked from nodes but
+///        cannot be claimed until the time lock on those individual stakes has been unlocked.
+///    - An OXEN (pre-SESH) address has the same values as numbers, directly in the object, for
+///      OXEN: `amount` (the accrued OXEN to go into the next reward payout, in place of
+///      `claimable`), `lifetime_locked_stakes`, `lifetime_unlocked_stakes`, `lifetime_rewards`,
+///      `lifetime_liquidated_stakes`, `locked_stakes` and `timelocked_stakes`.
+///  - `height` -- the height that the values are as of.
+///
+/// Example output:
+///
+/// ```json
+/// {
+///   "balances": [
+///     {
+///       "address": "0xB4F7975dCD7c8384089c1902568591aDa833111B",
+///       "found": true,
+///       "amounts": {
+///         "0x10Ea9E5303670331Bdddfa66A4cEA47dae4fcF3b": {
+///           "claimable": "0x75bcd15",
+///           "lifetime_locked_stakes": "0x16bcc41e9000",
+///           "lifetime_unlocked_stakes": "0x0",
+///           "lifetime_rewards": "0x75bcd15",
+///           "lifetime_liquidated_stakes": "0x0",
+///           "locked_stakes": "0x16bcc41e9000",
+///           "timelocked_stakes": "0x0"
+///         }
+///       }
+///     }
+///   ],
+///   "height": 2300000,
+///   "status": "OK"
+/// }
+/// ```
 
 struct GET_ACCRUED_REWARDS : PUBLIC {
     static constexpr auto names() { return NAMES("get_accrued_rewards"); }
@@ -2303,6 +2458,146 @@ struct GET_ACCRUED_REWARDS : PUBLIC {
 ///    atomic OXEN units.
 struct GET_ACCRUED_BATCHED_EARNINGS : GET_ACCRUED_REWARDS {
     static constexpr auto names() { return NAMES("get_accrued_batched_earnings"); }
+};
+
+/// RPC: blockchain/get_block_rewards
+///
+/// The reward of a block in each reward currency: what the currency's pool emits and pays in it,
+/// and (where this node holds them) what its reward split credited to wallets and carried to the
+/// next block.  Only for blocks from HF21.
+///
+/// Inputs:
+/// - `height` -- the block's height; the top block if omitted.
+///
+/// Outputs:
+/// - `status` -- generic RPC error code; "OK" means the request was successful.
+/// - `height` -- the block's height.
+/// - `rewards` -- a list with an entry for each reward currency existing as of the block, in
+///   currency index order: before HF23, SESH's alone.  The amounts are in the currency's atomic
+///   units, as "0x"-prefixed hex strings.  Each entry has:
+///   - `token` -- the currency's token address.
+///   - `pool_emission` -- the pool's rate in the block: the block's `l2_rates` entry (before HF23,
+///     the block's `l2_reward`).
+///   - `pool_reward` -- what the pool pays in the block: the lowest `pool_emission` of the 15
+///     blocks before it (before HF23, the block's reward).
+///   - `fixed_reward` -- FOLD's fixed emission in the block; omitted when 0 (and so before HF23).
+///   - `total_reward` -- the block's reward in the currency: `pool_reward` + `fixed_reward` (so
+///     `pool_reward` itself when there is no `fixed_reward`).
+///   - `block_payout` -- what the block's reward split credited to wallets.
+///   - `carried` -- what the split didn't pay out (its roundings, or everything when there was too
+///     little to split), which is carried to the next block.  From HF23, `block_payout` =
+///     `pool_reward` + `fixed_reward` + the previous block's `carried` - `carried`.  Before HF23
+///     nothing is carried (`carried` is "0x0"), and `pool_reward` - `block_payout` is the old
+///     split's rounding: at HF22, which rounded each credit to the nearest unit, it can be
+///     negative.
+///
+///   `block_payout` and `carried` come together or not at all: both present means the node holds
+///   the block's record, neither present means it doesn't.  They are given for every block on a
+///   `--full-history` node, and otherwise only for the most recent few blocks that the node still
+///   holds in memory.
+///
+/// A pool rate vote that passes in block N sets that currency's previous rate for block N+1: N+1's
+/// header carries the voted rate, or one a single step from it.  A block's pool reward is the
+/// lowest pool emission of the 15 blocks before it, so the change reaches the payout from block
+/// N+2: a decrease (including to 0, which stops the currency's payouts) from N+2 itself, an
+/// increase once all 15 blocks before the block carry it.
+///
+/// Example output:
+///
+/// ```json
+/// {
+///   "height": 2300000,
+///   "rewards": [
+///     {
+///       "token": "0x10Ea9E5303670331Bdddfa66A4cEA47dae4fcF3b",
+///       "pool_emission": "0x7d8b8ff3a",
+///       "pool_reward": "0x7d8b8ff3a",
+///       "total_reward": "0x7d8b8ff3a",
+///       "block_payout": "0x7d8b8ff31",
+///       "carried": "0x9"
+///     },
+///     {
+///       "token": "0x0123456789abcdef0123456789ABCDEF01234567",
+///       "pool_emission": "0x0",
+///       "pool_reward": "0x0",
+///       "fixed_reward": "0xde0b6b3a7640000",
+///       "total_reward": "0xde0b6b3a7640000",
+///       "block_payout": "0xde0b6b3a763fffd",
+///       "carried": "0x3"
+///     }
+///   ],
+///   "status": "OK"
+/// }
+/// ```
+struct GET_BLOCK_REWARDS : PUBLIC {
+    static constexpr auto names() { return NAMES("get_block_rewards"); }
+
+    struct request_parameters {
+        std::optional<uint64_t> height;
+    } request;
+};
+
+/// RPC: blockchain/get_pool_rate_votes
+///
+/// The pool rate votes as of the top block: the proposals, made in transactions in the chain, that
+/// a currency's pool rate become a given rate (creating the currency if its token isn't one yet),
+/// and how the service nodes' votes on each stand.  Proposals still in the mempool are in
+/// `get_pending_events`.
+///
+/// Inputs: none.
+///
+/// Outputs:
+/// - `status` -- generic RPC error code; "OK" means the request was successful.
+/// - `height` -- the height of the block that the votes are as of.
+/// - `votes` -- the votes still pending, and those that passed in that block, in transaction id
+///   order.  Each has:
+///   - `txid` -- the transaction that proposed it.
+///   - `token` -- the currency's token address.
+///   - `rate` -- the proposed rate, per block in the currency's atomic units, as a "0x"-prefixed
+///     hex string.
+///   - `height_added` -- the height of the block that included the proposal, which counts as its
+///     first confirmation.
+///   - `last_height` -- the height of the last block that votes on it.
+///   - `confirmations`, `denials` -- its yes and no votes so far, in whole votes, as
+///     `get_pending_events` gives them: a block's vote counts 1, except that a pulse block made in
+///     the Nth backup round counts 1/(N+1), so these can be fractional.
+///   - `passed` -- true if it passed in the block that the votes are as of.  It then sets its
+///     currency's previous rate for the next block (see `get_block_rewards` for when the rate
+///     reaches the payouts), and is gone after that block.
+/// - `pass_margin` -- how far a vote's `confirmations` must outnumber its `denials` for it to pass,
+///   in the same whole votes.
+/// - `full_vote` -- only in the response to a bt-encoded request, which has no fractional numbers:
+///   its vote values (`confirmations`, `denials` and `pass_margin`) are then integer vote weights
+///   rather than whole votes, and this is the weight of one whole vote, which divides them into
+///   votes.
+///
+/// A vote passes in the block in which its `confirmations` - `denials` reaches `pass_margin`.  It
+/// fails, and is gone, if it hasn't passed by `last_height`, or as soon as it couldn't reach the
+/// margin even if every block left to `last_height` confirmed it.
+///
+/// Example output:
+///
+/// ```json
+/// {
+///   "height": 2400000,
+///   "votes": [
+///     {
+///       "txid": "3c3cc7ef6ee44fce6ae7aaaa83e01d5dbd8a6bdbebd63b9127839a6a1f3a9a19",
+///       "token": "0x10Ea9E5303670331Bdddfa66A4cEA47dae4fcF3b",
+///       "rate": "0x6fc23ac00",
+///       "height_added": 2399970,
+///       "last_height": 2400049,
+///       "confirmations": 28.0,
+///       "denials": 2.0,
+///       "passed": false
+///     }
+///   ],
+///   "pass_margin": 40.0,
+///   "status": "OK"
+/// }
+/// ```
+struct GET_POOL_RATE_VOTES : PUBLIC, NO_ARGS {
+    static constexpr auto names() { return NAMES("get_pool_rate_votes"); }
 };
 
 /// Dev-RPC: service_node/storage_server_ping
@@ -2395,23 +2690,6 @@ struct SESSION_ROUTER_PING : RPC_COMMAND {
     } request;
 };
 
-/// RPC: service_node/get_staking_requirement
-///
-/// Get the required amount of Oxen to become a Service Node at the queried height.
-/// For devnet and testnet values, ensure the daemon is started with the
-/// `--devnet` or `--testnet` flags respectively.
-///
-/// Inputs: None
-///
-/// Outputs:
-///
-/// - `status` -- generic RPC error code; "OK" means the request was successful.
-/// - `staking_requirement` -- The staking requirement in Oxen, in atomic units.
-/// - `height` -- The current blockchain height for which the staking requirement applies.
-struct GET_STAKING_REQUIREMENT : PUBLIC, NO_ARGS {
-    static constexpr auto names() { return NAMES("get_staking_requirement"); }
-};
-
 /// RPC: blockchain/get_service_node_blacklisted_key_images
 ///
 /// Get information on blacklisted Service Node key images.
@@ -2461,10 +2739,13 @@ struct BLS_EXIT_LIQUIDATION_LIST : PUBLIC {
 
 /// RPC: service_node/bls_rewards_request
 ///
-/// Sends a request out for all nodes to sign a BLS signature of the rewards amount that an address
-/// is allowed to withdraw.  This signs the *lifetime earnings* of that address, not the payable
+/// Sends a request out for all nodes to sign a BLS signature of the rewards that an address is
+/// allowed to withdraw.  This signs the *lifetime earnings* of that address, not the payable
 /// amount: the smart contract takes care of tracking how much has already been paid, and paying out
-/// the difference.
+/// the difference.  It signs the address's lifetime SESH amount, for the BN254 contract's
+/// `updateRewardsBalance`, at every hard fork; an address's balances in other currencies are only
+/// claimable through `bls381_rewards_request` once the contract has switched to BLS12-381.  An
+/// address with no SESH to claim (including one with only the new token) is refused.
 ///
 /// Inputs:
 ///
@@ -2487,18 +2768,123 @@ struct BLS_EXIT_LIQUIDATION_LIST : PUBLIC {
 ///
 /// - `status` -- generic RPC error code; "OK" means the request was successful.
 /// - `address` -- The requested address
-/// - `amount` -- The lifetime amount that the address can submit to the smart contract (the claimed
-///   amount allowed will be this minus any previously claimed amounts).
+/// - `amount` -- the lifetime SESH amount that the address can submit to the smart contract (the
+///   claimed amount allowed will be this minus any previously claimed amounts).
 /// - `height` -- The oxen blockchain height that the rewards have been calculated for
-/// - `signed_message` -- The message that has been signed by the network
-/// - `signature` -- BLS signature of the message
-/// - `signers_bls_pubkeys` -- array of bls pubkeys of the nodes that signed
+/// - `msg_to_sign` -- The message that has been signed by the network
+/// - `signature` -- BLS signature of the message, aggregated from the nodes that signed it
+/// - `aggregate_pubkey` -- the aggregate of the BLS pubkeys of the nodes that signed
+/// - `non_signer_indices` -- the rewards contract's service node IDs of the contract's nodes that
+///   did not sign, as the contract takes them along with the signature
 struct BLS_REWARDS_REQUEST : PUBLIC {
     static constexpr auto names() { return NAMES("bls_rewards_request"); }
 
     struct request_parameters {
         eth::address address;
         int64_t height = -1;
+    } request;
+};
+
+/// RPC: service_node/bls381_rewards_request
+///
+/// Asks the service nodes to sign, with their BLS12-381 keys, the lifetime balances of an address
+/// in every reward currency where they aren't 0, and returns the aggregate signature in the form
+/// that the rewards contract's BLS12-381 claim of reward balances takes.  This signs the *lifetime
+/// earnings* of the address, not the payable amount: the contract tracks how much has already been
+/// paid, and pays the difference.
+///
+/// The registered service nodes that have a BLS12-381 key recorded from the contract are asked,
+/// and each signature is verified under that key.  The signatures are then matched with the
+/// contract's node list (from its `allServiceNodeIDsV2()`): a contract node counts as a signer only
+/// if the node with its Ed25519 pubkey signed and the key the signature was verified under is the
+/// contract's key for it.  Signatures from any other node are left out of the aggregate.
+///
+/// This works whether or not the contract's switch to BLS12-381 has been confirmed (before the
+/// switch it shows whether the keys loaded into the contract give a signature that the contract
+/// would accept), but needs a contract with `allServiceNodeIDsV2()`, and an oxend with its own L2
+/// provider.
+///
+/// Inputs:
+///
+/// - `address` -- the address whose lifetime rewards to sign.
+/// - `height` -- the block height of the rewards, or, if 0 or negative, a height relative to the
+///   current top block (as known by *this* node): 0 is the top block, -1 the block before it.  The
+///   default is -1, which is recommended because a node that has not yet received the newest block
+///   cannot sign its rewards.  Nodes keep the rewards of only the most recent few blocks.
+///
+/// Outputs:
+///
+/// - `status` -- generic RPC error code; "OK" means the request was successful.
+/// - `address` -- the address whose rewards were signed.
+/// - `balances` -- the lifetime balances of the address: one per currency where it isn't 0,
+///   ascending by token address, each a dict of `token` (the currency's token address) and
+///   `amount` (in atomic units, as a "0x"-prefixed hex string).
+/// - `height` -- the block height of the rewards.
+/// - `message` -- the bytes that the nodes signed: the L2 chain ID (32 bytes, big-endian), the
+///   rewards contract address (20 bytes), the address (20 bytes), then each balance's token (20
+///   bytes) and amount (32 bytes, big-endian).
+/// - `signature` -- the aggregate BLS12-381 signature, as the 192 bytes of its uncompressed
+///   coordinates (X.c1, X.c0, Y.c1, Y.c0, 48 bytes each), which is the signature argument of the
+///   contract's claim.
+/// - `aggregate_pubkey` -- the aggregate of the signers' BLS12-381 keys, as the 96 bytes of its
+///   uncompressed coordinates (X, Y).  The contract does not take it: it is the contract's
+///   `bls381AggregatePubkey()` less the keys of the non-signers, and can be checked against that.
+/// - `non_signer_indices` -- the contract IDs of the nodes that did not sign, which is the IDs
+///   argument of the contract's claim.
+///
+/// Binary values are hex for a JSON request, and bytes for a bt-encoded one.
+struct BLS381_REWARDS_REQUEST : PUBLIC {
+    static constexpr auto names() { return NAMES("bls381_rewards_request"); }
+
+    struct request_parameters {
+        eth::address address;
+        int64_t height = -1;
+    } request;
+};
+
+/// RPC: service_node/bls381_exit_request
+///
+/// Asks the service nodes to sign, with their BLS12-381 keys, the exit or the liquidation of a node
+/// from the rewards contract, and returns the aggregate signature in the form that the contract's
+/// BLS12-381 `exitBLSPublicKeyWithSignature` and `liquidateBLSPublicKeyWithSignature` take.  The
+/// nodes are asked, and their signatures matched with the contract, as for
+/// `bls381_rewards_request`, and the same requirements apply.
+///
+/// Each node only signs if, by its own state, the node to remove is removable (for an exit) or
+/// liquidatable (for a liquidation): it is in the recently removed list (and, for a liquidation,
+/// past its liquidation height), or it is in the contract (as its L2 tracker last fetched the
+/// contract's node list) but neither registered nor the subject of a pending registration.
+///
+/// Inputs:
+///
+/// - `pubkey` -- the Ed25519 service node pubkey of the node to remove.
+/// - `liquidate` -- required: true for a liquidation, false for an exit.  An exit is available to
+///   a node that has left the network; a liquidation pays the wallet that submits it a share of
+///   the operator's stake, and is only available once the node may be liquidated.
+///
+/// Outputs:
+///
+/// - `status` -- generic RPC error code; "OK" means the request was successful.
+/// - `pubkey` -- the Ed25519 service node pubkey of the node to remove.
+/// - `timestamp` -- the unix time in the signed message, which the contract checks has not
+///   expired.
+/// - `message` -- the bytes that the nodes signed: the L2 chain ID (32 bytes, big-endian), the
+///   rewards contract address (20 bytes), the pubkey (32 bytes) and the timestamp (32 bytes,
+///   big-endian).
+/// - `signature` -- the aggregate BLS12-381 signature, as the 192 bytes of its uncompressed
+///   coordinates (X.c1, X.c0, Y.c1, Y.c0, 48 bytes each), which is the `blsSignature` argument.
+/// - `aggregate_pubkey` -- the aggregate of the signers' BLS12-381 keys, as the 96 bytes of its
+///   uncompressed coordinates (X, Y); see `bls381_rewards_request`.
+/// - `non_signer_indices` -- the contract IDs of the nodes that did not sign, which is the `ids`
+///   argument.
+///
+/// Binary values are hex for a JSON request, and bytes for a bt-encoded one.
+struct BLS381_EXIT_REQUEST : PUBLIC {
+    static constexpr auto names() { return NAMES("bls381_exit_request"); }
+
+    struct request_parameters {
+        crypto::public_key pubkey;
+        bool liquidate;
     } request;
 };
 
@@ -2536,9 +2922,13 @@ struct BLS_REWARDS_REQUEST : PUBLIC {
 ///
 /// - `status` -- generic RPC error code; "OK" means the request was successful.
 /// - `bls_pubkey` -- The bls pubkey of the node to exit/liquidate
-/// - `signed_message` -- The message that has been signed by the network
-/// - `signature` -- BLS signature of the message
-/// - `signers_bls_pubkeys` -- array of bls pubkeys of the nodes that signed
+/// - `timestamp` -- the unix timestamp included in the signed message, which the contract requires
+///   to be recent
+/// - `msg_to_sign` -- The message that has been signed by the network
+/// - `signature` -- BLS signature of the message, aggregated from the nodes that signed it
+/// - `aggregate_pubkey` -- the aggregate of the BLS pubkeys of the nodes that signed
+/// - `non_signer_indices` -- the rewards contract's service node IDs of the contract's nodes that
+///   did not sign, as the contract takes them along with the signature
 struct BLS_EXIT_LIQUIDATION_REQUEST : PUBLIC {
     static constexpr auto names() { return NAMES("bls_exit_liquidation_request"); }
 
@@ -2572,9 +2962,22 @@ struct BLS_EXIT_LIQUIDATION_REQUEST : PUBLIC {
 /// - `bls_signature` -- A BLS "proof of possession" signature required for adding this SN to the
 ///   contract, signing the operator address and the two public keys (BLS and SN).  This is passed
 ///   to the contract as 4 integers, in the serviceNodeParams.sigs0 through .sigs3 parameters.
-/// - `operator_address` -- The operator's ethereum wallet address.  The BLS signature returned by
-///   this request will only be usable for a registration that has this address listed as the
-///   operator.
+/// - `bls381_pubkey` -- The node's BLS12-381 public key, for registration with the updated rewards
+///   contract, which takes it in place of `bls_pubkey`.  This is the affine coordinates X and Y of
+///   the key's point, each a 48-byte big-endian integer, concatenated (96 bytes).
+/// - `bls381_signature` -- A BLS12-381 "proof of possession" signature, for registration with the
+///   updated rewards contract, which takes it in place of `bls_signature`.  It signs the
+///   concatenation of the network's chain id (as a 32-byte big-endian integer), the rewards
+///   contract address, `bls381_pubkey`, the operator address and the service node's Ed25519
+///   pubkey, using the domain separation tag
+///   `SessionSN-Registration-V01-BLS12381G2_XMD:SHA-256_SSWU_RO_`.  It is given as the affine
+///   coordinates of the signature's point in the order of the standard uncompressed serialization,
+///   X.c1, X.c0, Y.c1, Y.c0, each a 48-byte big-endian integer, concatenated (192 bytes).
+/// - `service_node_signature_v2` -- This service node's Ed25519 signature of its Ed25519 pubkey
+///   followed by `bls381_pubkey` (64 bytes), for registration with the updated rewards contract.
+/// - `operator_address` -- The operator's ethereum wallet address.  The `bls_signature` and
+///   `bls381_signature` returned by this request are only usable for a registration that has this
+///   address listed as the operator.
 struct CONTRACT_REGISTRATION : RPC_COMMAND {
     static constexpr auto names() { return NAMES("contract_registration"); }
 
@@ -2674,7 +3077,9 @@ struct GET_SN_STATE_CHANGES : RPC_COMMAND {
 /// - `rewards_contract` -- the rewards contract address being queried
 /// - `latest_height` -- the latest L2 height retrieved
 /// - `synced_height` -- the L2 height up to which L2 events have been processed.
-/// - `registrations` -- recently observed L2 registration events
+/// - `registrations` -- recently observed L2 registration events, staked in SESH
+/// - `registrations_v3` -- recently observed L2 registration events with a BLS12-381 key, staked in
+///   SESH or the new token (from HF23)
 /// - `unlocks` -- recently observed L2 unlock events
 /// - `exits` -- recently observed L2 exit events (both regular and liquidations)
 /// - `req_changes` -- recently objected L2 staking requirement changes.  This is typically empty,
@@ -3030,6 +3435,7 @@ using core_rpc_types = tools::type_list<
         GET_BLOCK_HEADERS_RANGE,
         GET_BLOCK_HEADER_BY_HASH,
         GET_BLOCK_HEADER_BY_HEIGHT,
+        GET_BLOCK_REWARDS,
         GET_CHECKPOINTS,
         GET_COINBASE_TX_SUM,
         GET_CONNECTIONS,
@@ -3043,6 +3449,7 @@ using core_rpc_types = tools::type_list<
         GET_OUTPUT_HISTOGRAM,
         GET_PEER_LIST,
         GET_PENDING_EVENTS,
+        GET_POOL_RATE_VOTES,
         GET_QUORUM_STATE,
         GET_SERVICE_KEYS,
         GET_SERVICE_NODES,
@@ -3051,13 +3458,14 @@ using core_rpc_types = tools::type_list<
         BLS_REWARDS_REQUEST,
         BLS_EXIT_LIQUIDATION_LIST,
         BLS_EXIT_LIQUIDATION_REQUEST,
+        BLS381_REWARDS_REQUEST,
+        BLS381_EXIT_REQUEST,
         CONTRACT_REGISTRATION,
         GET_SERVICE_NODE_REGISTRATION_CMD,
         GET_SERVICE_NODE_REGISTRATION_CMD_RAW,
         GET_SERVICE_NODE_STATUS,
         GET_SERVICE_PRIVKEYS,
         GET_SN_STATE_CHANGES,
-        GET_STAKING_REQUIREMENT,
         GET_TRANSACTIONS,
         GET_TRANSACTION_POOL,
         GET_TRANSACTION_POOL_HASHES,

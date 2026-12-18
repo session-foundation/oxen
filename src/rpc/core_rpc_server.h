@@ -34,9 +34,11 @@
 #include <boost/program_options/options_description.hpp>
 #include <boost/program_options/variables_map.hpp>
 #include <memory>
+#include <span>
 #include <variant>
 
 #include "common/json_binary_proxy.h"
+#include "common/uint128.h"
 #include "core_rpc_server_binary_commands.h"
 #include "core_rpc_server_commands_defs.h"
 #include "crypto/eth.h"
@@ -61,6 +63,30 @@ template <typename T>
 constexpr bool FIXME_has_nested_response_v = FIXME_has_nested_response<T>::value;
 
 class core_rpc_server;
+
+/// Sets `e` to the JSON description of `tx`'s tx_extra fields, as get_transactions gives it with
+/// `tx_extra` requested: binary values as hex, or as bytes if `is_bt`.  `nettype` is the network
+/// the transaction is from, for its addresses and its registrations' staking requirement.
+void load_tx_extra_data(nlohmann::json& e, const transaction& tx, network_type nettype, bool is_bt);
+
+/// A block header's `l2_rates` as the RPC gives them: an object of each currency's non-zero rate in
+/// `rates`, keyed by the token address that `tokens` gives for its currency index.  A rate with no
+/// token is left out: only a block from an alt chain on which a currency was created that this node
+/// doesn't have can carry one.
+nlohmann::json l2_rates_json(
+        std::span<const oxen::uint128> rates, std::span<const eth::address> tokens);
+
+/// A vote value (a tally or margin of service nodes' votes, as get_pending_events gives them) from
+/// its integer `weight` in L2_VOTE_FULL_SCORE units: in whole votes for a JSON request, which can
+/// be fractional (a backup pulse round's vote counts a fraction of a vote); the integer weight
+/// itself for a bt request, as bt has no fractional numbers (the response then gives `full_vote`,
+/// the weight of a whole vote).
+nlohmann::json vote_value(int64_t weight, bool is_bt);
+
+/// A pending registration's operator fee (as get_pending_events gives it) from `fee`, in 10000ths
+/// (STAKING_FEE_BASIS): a percentage for a JSON request (12.34 for 12.34%); `fee` itself for a bt
+/// request, as bt has no fractional numbers.
+nlohmann::json fee_value(uint64_t fee, bool is_bt);
 
 /// The level at which an RPC server logs a request that failed with `e`: a request for something
 /// this node doesn't have (an unknown id, or history it no longer keeps) is the client's business,
@@ -125,6 +151,61 @@ namespace detail {
  * reference, and defers sending a reply; a caller can thus stash the shared_ptr until a reply is
  * ready at a later point, without blocking the RPC server.
  */
+// Sets the BLS12-381 pubkey fields of a service node's entry in get_service_nodes (and the other
+// requests that return such entries), as `requested` selects them: `pubkey_bls381` to the node's
+// key, `pubkey_bls381_uncompressed` to the same key as X || Y, and `pubkey_bls381_proofonly` to
+// true if that key is from the node's latest proof because it has no recorded key.  The key is
+// `recorded_pubkey`, the key from the rewards contract, if the node has one, and otherwise
+// `proof_pubkey`, the key from its latest proof; with neither, no fields are set.
+void set_bls381_pubkey_fields(
+        nlohmann::json& entry,
+        tools::json_binary_proxy::fmt format,
+        const std::unordered_set<std::string>& requested,
+        const eth::bls381_public_key& recorded_pubkey,
+        const eth::bls381_public_key& proof_pubkey);
+
+// Returns true if get_all_uptime_proofs includes `proof`, the latest proof of a node that is
+// (`registered`) a registered, fully funded service node, or (`recently_removed`) in the recently
+// removed list, as long as the proof was kept as received.  A recently removed node is still in the
+// rewards contract until its exit, which a paused contract refuses, and the contract cannot switch
+// to BLS12-381 keys until it has a key for every node it holds; so the dump, which those keys are
+// taken from, must have the proofs of those nodes too.
+bool dumps_uptime_proof(const uptime_proof::Proof& proof, bool registered, bool recently_removed);
+
+// The removability of the nodes that oxend has a record of (registered or recently removed), as the
+// service node RPCs report it in `is_removable` and `is_liquidatable`: a node is removable from the
+// rewards contract if it is in the recently removed list, and also liquidatable once the blockchain
+// height has reached its liquidation height.  (Blockchain::is_node_removable also counts a node
+// that is in the contract but unknown to oxend, which has no entry in these RPCs.)
+class removable_nodes {
+  public:
+    // `height` is the current blockchain height: the top block's height plus one.
+    explicit removable_nodes(uint64_t height) : height{height} {}
+
+    // Records a node of the recently removed list.
+    void add(const service_nodes::service_node_list::recently_removed_node& node);
+
+    // Sets `is_removable` and `is_liquidatable`, as requested, in `entry`, the entry of the node
+    // with pubkey `sn_pubkey`.
+    void set_fields(
+            nlohmann::json& entry,
+            const std::unordered_set<std::string>& requested,
+            const crypto::public_key& sn_pubkey) const;
+
+  private:
+    uint64_t height;
+    std::unordered_map<crypto::public_key, uint64_t> liquidation_heights;
+};
+
+// Sets the fields of a BLS12-381 signing response that carry the signature: `message` (the signed
+// bytes), `aggregate_pubkey` and `signature` (each as its uncompressed coordinates, the form the
+// rewards contract takes) and `non_signer_indices`.
+void set_signature_fields(
+        nlohmann::json& response,
+        tools::json_binary_proxy& response_hex,
+        const std::vector<uint8_t>& message,
+        const eth::contract_signature<eth::bls381_scheme>& sig);
+
 class core_rpc_server {
   public:
     core_rpc_server(core& cr, nodetool::node_server& p2p);
@@ -190,7 +271,6 @@ class core_rpc_server {
     void invoke(GET_BANS& get_bans, rpc_context context);
     void invoke(SET_BANS& set_bans, rpc_context context);
     void invoke(GET_CHECKPOINTS& get_checkpoints, rpc_context context);
-    void invoke(GET_STAKING_REQUIREMENT& get_staking_requirement, rpc_context context);
     void invoke(GET_SERVICE_KEYS& get_service_keys, rpc_context context);
     void invoke(GET_SERVICE_PRIVKEYS& get_service_privkeys, rpc_context context);
     void invoke(
@@ -203,6 +283,10 @@ class core_rpc_server {
             BLS_EXIT_LIQUIDATION_REQUEST& rpc,
             rpc_context context,
             std::shared_ptr<responder> keepalive);
+    void invoke(
+            BLS381_REWARDS_REQUEST& rpc, rpc_context context, std::shared_ptr<responder> keepalive);
+    void invoke(
+            BLS381_EXIT_REQUEST& rpc, rpc_context context, std::shared_ptr<responder> keepalive);
     void invoke(CONTRACT_REGISTRATION& rpc, rpc_context context);
     void invoke(RELAY_TX& relay_tx, rpc_context context);
     void invoke(GET_BLOCK_HEADERS_RANGE& get_block_headers_range, rpc_context context);
@@ -219,6 +303,8 @@ class core_rpc_server {
     void invoke(GET_OUTPUT_HISTOGRAM& get_output_histogram, rpc_context context);
     void invoke(ONS_OWNERS_TO_NAMES& ons_owners_to_names, rpc_context context);
     void invoke(GET_ACCRUED_REWARDS& rpc, rpc_context context);
+    void invoke(GET_BLOCK_REWARDS& rpc, rpc_context context);
+    void invoke(GET_POOL_RATE_VOTES& rpc, rpc_context context);
     void invoke(ONS_INFO& info, rpc_context context);
 
     // Deprecated Monero NIH binary endpoints:
@@ -263,28 +349,107 @@ class core_rpc_server {
             const crypto::public_key& sn_pubkey,
             const service_nodes::service_node_info& sn_info,
             uint64_t top_height,
-            const std::unordered_map<eth::bls_public_key, bool>* removable,
+            const removable_nodes& removable,
             bool oxen10_compat_fields = false);
+
+    // Returns the removability of the nodes that oxend has a record of, at the current height.
+    removable_nodes current_removable_nodes() const;
+
+    // The chain as get_pending_events describes the pending events against it: read once, under
+    // the pool and chain locks, before the service node list's lock is taken (see m_sn_mutex).
+    struct pending_events_chain {
+        uint64_t top_height;
+        removable_nodes removable;
+    };
 
     void add_event_sn_info(
             json& entry,
             const eth::bls_public_key& blspk,
             bool is_bt,
+            const pending_events_chain& chain,
             std::function<void(const service_nodes::service_node_info&)> extra_call = nullptr);
-    void add_event_details(
-            GET_PENDING_EVENTS& pending, json&& entry, const eth::event::NewServiceNodeV2& newsn);
+    // Like the above, for an event that names the node by its pubkey: sets the "sn_pubkey" field,
+    // and the "registered" or "recently_removed" key if the node is one of those.
+    void add_event_sn_info(
+            json& entry,
+            const crypto::public_key& pubkey,
+            bool is_bt,
+            const pending_events_chain& chain,
+            std::function<void(const service_nodes::service_node_info&)> extra_call = nullptr);
+    void add_event_sn_details(
+            json& entry,
+            const crypto::public_key& pubkey,
+            bool is_bt,
+            const pending_events_chain& chain,
+            std::function<void(const service_nodes::service_node_info&)> extra_call);
     void add_event_details(
             GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::NewServiceNodeV2& newsn);
+    void add_event_details(
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::NewServiceNodeV3& newsn);
+    // The fields of a V2 or V3 registration other than its key, of a node to be staked in
+    // `staking_token`; adds the entry to the registrations.
+    template <typename Registration>
+    void add_registration_details(
+            GET_PENDING_EVENTS& pending,
+            json&& entry,
+            const Registration& newsn,
+            const eth::address& staking_token);
+    void add_event_details(
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
             json&& entry,
             const eth::event::ServiceNodeExitRequest& exit_req);
     void add_event_details(
-            GET_PENDING_EVENTS& pending, json&& entry, const eth::event::ServiceNodeExit& exit);
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::ServiceNodeExit& exit);
     void add_event_details(
             GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
             json&& entry,
             const eth::event::StakingRequirementUpdated& stake_upd);
     void add_event_details(
-            GET_PENDING_EVENTS& pending, json&& entry, const eth::event::ServiceNodePurge& purge);
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::ServiceNodePurge& purge);
+    void add_event_details(
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::ServiceNodeExitRequestV2& exit_req);
+    void add_event_details(
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::ServiceNodeExitV2& exit);
+    void add_event_details(
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::ServiceNodePurgeV2& purge);
+    void add_event_details(
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::BLS381PubkeysLoaded& loaded);
+    void add_event_details(
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::BLS381Activated& activation);
+    void add_event_details(
+            GET_PENDING_EVENTS& pending,
+            const pending_events_chain& chain,
+            json&& entry,
+            const eth::event::PoolRateVote& vote);
 
     core& m_core;
     nodetool::node_server& m_p2p;

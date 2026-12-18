@@ -55,7 +55,6 @@ add_subdirectory(p2p)
 add_subdirectory(daemonizer)
 add_subdirectory(daemon)
 add_subdirectory(simplewallet)
-add_subdirectory(sqlitedb)
 add_subdirectory(network_config)
 
 add_subdirectory(blockchain_utilities)

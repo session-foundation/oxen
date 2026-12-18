@@ -37,8 +37,12 @@
 #include "cryptonote_config.h"
 #include "cryptonote_core/pulse.h"
 #include "oxen_economy.h"
+#include "networks.h"
 
 #include <sodium/crypto_generichash.h>
+#include <sodium/crypto_sign.h>
+
+#include <algorithm>
 
 TEST(service_nodes, staking_requirement)
 {
@@ -128,6 +132,32 @@ TEST(service_nodes, staking_requirement)
     uint64_t mainnet_expected = 15000 * oxen::COIN;
     ASSERT_EQ(mainnet_requirement, mainnet_expected);
   }
+}
+
+// The pre-HF13 mainnet requirement is exactly what the chain was built with (by double arithmetic on
+// x86-64), which on x87 (32-bit x86) doubles is off by one at 483 of these heights and forks a
+// replaying node off the chain at 135202.
+TEST(service_nodes, staking_requirement_pre_hf13_exact)
+{
+  constexpr auto MAINNET = cryptonote::network_type::MAINNET;
+  // The first heights where x87 differs, with the pre-HF11 formula (102266) and with the HF11 one
+  // (236016), and the two that change the mainnet SN list (113154 and 135202).
+  EXPECT_EQ(service_nodes::get_default_staking_requirement(MAINNET, 102266), 44810328192503);
+  EXPECT_EQ(service_nodes::get_default_staking_requirement(MAINNET, 113154), 42841114108176);
+  EXPECT_EQ(service_nodes::get_default_staking_requirement(MAINNET, 135202), 39188086076254);
+  EXPECT_EQ(service_nodes::get_default_staking_requirement(MAINNET, 236016), 27162761993078);
+
+  // FNV-1a over the little-endian requirements at every height from the SN hard fork to HF13, as
+  // the doubles computed them on x86-64.
+  uint64_t hash = 0xcbf29ce484222325;
+  for (uint64_t height = 101250; height < 385824; height++) {
+    uint64_t req = service_nodes::get_default_staking_requirement(MAINNET, height);
+    for (int i = 0; i < 8; i++) {
+      hash ^= (req >> (8 * i)) & 0xff;
+      hash *= 0x100000001b3;
+    }
+  }
+  EXPECT_EQ(hash, 0x28e937e20442148b);
 }
 
 static bool verify_vote(service_nodes::quorum_vote_t const &vote,
@@ -563,7 +593,7 @@ TEST(pulse, handshake_bitset_signature_hash)
 
   EXPECT_EQ(pulse::msg_signature_hash(cryptonote::hf::hf21_eth, top_hash, msg), expected(2));
   EXPECT_EQ(pulse::msg_signature_hash(cryptonote::hf::hf22_eth_fixup, top_hash, msg), expected(2));
-  EXPECT_EQ(pulse::msg_signature_hash(cryptonote::hf::hf23_larger_pulse, top_hash, msg), expected(4));
+  EXPECT_EQ(pulse::msg_signature_hash(cryptonote::hf::hf23_fold, top_hash, msg), expected(4));
   EXPECT_NE(expected(2), expected(4));
 
   // Other messages are signed the same whatever the hard fork.
@@ -571,7 +601,7 @@ TEST(pulse, handshake_bitset_signature_hash)
   msg.payload = std::monostate{};
   EXPECT_EQ(
       pulse::msg_signature_hash(cryptonote::hf::hf22_eth_fixup, top_hash, msg),
-      pulse::msg_signature_hash(cryptonote::hf::hf23_larger_pulse, top_hash, msg));
+      pulse::msg_signature_hash(cryptonote::hf::hf23_fold, top_hash, msg));
 }
 
 // A block already known to be valid (one in the compiled-in hash list) can have the checks of its
@@ -621,4 +651,198 @@ TEST(service_nodes, pulse_signatures_check_can_be_skipped)
   // So is a missing signature
   block.signatures.pop_back();
   EXPECT_FALSE(verify(false));
+}
+
+// The service node list stores quorums-only states built from a fresh state_t given only the
+// quorums and height, so the block leader they serialize must come from the state_t's own
+// initialisation rather than whatever memory it was constructed in.
+TEST(service_nodes, quorums_only_state_has_null_block_leader)
+{
+  using state_t = service_nodes::service_node_list::state_t;
+
+  // Written through volatile so that the poison isn't treated as a dead store to storage whose
+  // object lifetime hasn't begun yet (GCC's -flifetime-dse can drop a plain memset here).
+  alignas(state_t) unsigned char storage[sizeof(state_t)];
+  volatile unsigned char* poison = storage;
+  for (size_t i = 0; i < sizeof(storage); i++)
+    poison[i] = 0xAA;
+
+  service_nodes::quorum_manager quorums;
+  quorums.pulse = std::make_shared<service_nodes::quorum>();
+
+  auto* state = new (storage) state_t{nullptr};
+  state->only_loaded_quorums = true;
+  state->quorums = quorums;
+  state->height = 1234;
+
+  EXPECT_EQ(state->block_leader, crypto::null<crypto::public_key>);
+
+  state->~state_t();
+}
+
+// Every network leaves L2_MAX_PRODUCER_LAG_BLOCKS at its default of twice L2_TRACKER_SAFE_BLOCKS.
+static_assert(std::ranges::all_of(cryptonote::ALL_NETWORKS, [](auto net) {
+  const auto& config = cryptonote::get_config(net);
+  return config.L2_MAX_PRODUCER_LAG_BLOCKS == 2 * config.L2_TRACKER_SAFE_BLOCKS;
+}));
+static_assert(cryptonote::config::mainnet::config.L2_MAX_PRODUCER_LAG_BLOCKS == 560);
+static_assert(cryptonote::config::localdev::config.L2_MAX_PRODUCER_LAG_BLOCKS == 2);
+
+namespace {
+// A block at L2 height 1000 checked by a validator synced to 1010 with a safe height of 1005, a
+// maximum lag of 10 (so l2_heights 995 to 1010 are in bounds), a slot rate of 500 and an allowed
+// l2_reward range of [400, 600].
+pulse::l2_reward_check l2_check_base() {
+  return {
+      .block_l2_height = 1000,
+      .block_l2_reward = 500,
+      .synced_height = 1010,
+      .safe_height = 1005,
+      .max_lag = 10,
+      .rate = 500,
+      .min_reward = 400,
+      .max_reward = 600,
+  };
+}
+using l2_outcome = pulse::l2_reward_verdict::outcome;
+}  // namespace
+
+TEST(pulse, l2_reward_check_heights)
+{
+  auto c = l2_check_base();
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::accept);
+
+  // Above our synced height
+  c.block_l2_height = 1011;
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::above_synced);
+  c.block_l2_height = 1010;
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::accept);
+
+  // Exactly at the lag bound, and one block past it
+  c.block_l2_height = 995;
+  auto v = pulse::check_l2_reward(c);
+  EXPECT_EQ(v.result, l2_outcome::accept);
+  EXPECT_EQ(v.min_l2_height, 995);
+  c.block_l2_height = 994;
+  v = pulse::check_l2_reward(c);
+  EXPECT_EQ(v.result, l2_outcome::too_far_behind);
+  EXPECT_EQ(v.min_l2_height, 995);
+
+  // A safe height below the lag (e.g. a tracker that hasn't got a height yet) bounds nothing
+  // rather than underflowing
+  c.safe_height = 3;
+  c.block_l2_height = 0;
+  v = pulse::check_l2_reward(c);
+  EXPECT_EQ(v.result, l2_outcome::accept);
+  EXPECT_EQ(v.min_l2_height, 0);
+  c.safe_height = 10;
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::accept);
+  c.safe_height = 11;
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::too_far_behind);
+
+  // The height bounds are checked before the reward
+  c = l2_check_base();
+  c.block_l2_height = 2000;
+  c.rate = std::nullopt;
+  c.block_l2_reward = 1;
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::above_synced);
+}
+
+// From HF23 only the l2_height is checked: the reward fields are ignored.
+TEST(pulse, l2_height_check_alone)
+{
+  auto c = l2_check_base();
+  c.rate = std::nullopt;
+  c.block_l2_reward = 1;
+  EXPECT_EQ(pulse::check_l2_height(c).result, l2_outcome::accept);
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::rate_unknown);
+  c.block_l2_height = 1011;
+  EXPECT_EQ(pulse::check_l2_height(c).result, l2_outcome::above_synced);
+  c.block_l2_height = 994;
+  EXPECT_EQ(pulse::check_l2_height(c).result, l2_outcome::too_far_behind);
+}
+
+TEST(pulse, l2_reward_check_reward)
+{
+  auto c = l2_check_base();
+  auto v = pulse::check_l2_reward(c);
+  EXPECT_EQ(v.result, l2_outcome::accept);
+  EXPECT_EQ(v.expected, 500);
+
+  c.block_l2_reward = 501;
+  v = pulse::check_l2_reward(c);
+  EXPECT_EQ(v.result, l2_outcome::mismatch);
+  EXPECT_EQ(v.expected, 500);
+  c.block_l2_reward = 499;
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::mismatch);
+
+  // A rate below the range is clamped up to its minimum...
+  c.rate = 100;
+  c.block_l2_reward = 400;
+  v = pulse::check_l2_reward(c);
+  EXPECT_EQ(v.result, l2_outcome::accept);
+  EXPECT_EQ(v.expected, 400);
+  c.block_l2_reward = 100;
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::mismatch);
+
+  // ... and one above it down to its maximum
+  c.rate = 900;
+  c.block_l2_reward = 600;
+  v = pulse::check_l2_reward(c);
+  EXPECT_EQ(v.result, l2_outcome::accept);
+  EXPECT_EQ(v.expected, 600);
+  c.block_l2_reward = 900;
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::mismatch);
+
+  // No rate for the block's slot
+  c = l2_check_base();
+  c.rate = std::nullopt;
+  EXPECT_EQ(pulse::check_l2_reward(c).result, l2_outcome::rate_unknown);
+}
+
+TEST(service_nodes, reward_token_addresses)
+{
+  for (auto net : cryptonote::ALL_NETWORKS) {
+    const auto& config = cryptonote::get_config(net);
+    eth::address sesh, fold;
+    EXPECT_TRUE(tools::try_load_from_hex_guts(config.ETHEREUM_SESH_TOKEN, sesh)) << config.ETHEREUM_SESH_TOKEN;
+    EXPECT_TRUE(tools::try_load_from_hex_guts(config.ETHEREUM_FOLD_TOKEN, fold)) << config.ETHEREUM_FOLD_TOKEN;
+    EXPECT_NE(sesh, fold) << cryptonote::network_type_to_string(net);
+  }
+  const auto& mainnet = cryptonote::get_config(cryptonote::network_type::MAINNET);
+  const auto& fakechain = cryptonote::get_config(cryptonote::network_type::FAKECHAIN);
+  EXPECT_EQ(fakechain.ETHEREUM_SESH_TOKEN, mainnet.ETHEREUM_SESH_TOKEN);
+  EXPECT_EQ(fakechain.ETHEREUM_FOLD_TOKEN, mainnet.ETHEREUM_FOLD_TOKEN);
+}
+
+TEST(service_nodes, find_public_key_by_x25519)
+{
+  using service_nodes::service_node_list;
+
+  // Generates SN pubkeys until there is one with each value of the sign bit
+  auto new_pubkey = [](bool sign_bit) {
+    crypto::public_key pk;
+    crypto::ed25519_secret_key sk;
+    do
+      crypto_sign_ed25519_keypair(pk.data(), sk.data());
+    while (bool(pk[31] & 0x80) != sign_bit);
+    return pk;
+  };
+
+  service_node_list::state_t state{nullptr};
+  const crypto::public_key registered[] = {new_pubkey(false), new_pubkey(true)};
+  const crypto::public_key removed[] = {new_pubkey(false), new_pubkey(true)};
+  for (const auto& pk : registered)
+    state.service_nodes_infos[pk] = std::make_shared<service_nodes::service_node_info>();
+  for (const auto& pk : removed)
+    state.recently_removed_nodes.push_back(
+        service_nodes::service_node_list::recently_removed_node{.service_node_pubkey = pk});
+
+  for (const auto& pk : registered)
+    EXPECT_EQ(state.find_public_key(service_nodes::snpk_to_xpk(pk)), pk);
+  for (const auto& pk : removed)
+    EXPECT_EQ(state.find_public_key(service_nodes::snpk_to_xpk(pk)), pk);
+
+  const auto unknown = new_pubkey(true);
+  EXPECT_EQ(state.find_public_key(service_nodes::snpk_to_xpk(unknown)), crypto::null<crypto::public_key>);
 }

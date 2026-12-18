@@ -1,17 +1,24 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string_view>
 
 #include "common/formattable.h"
 #include "crypto/crypto.h"                      // crypto::hash ...
 #include "cryptonote_basic/cryptonote_basic.h"  // pulse_random_value
 #include "cryptonote_config.h"                  // cryptonote::network_type ...
+#include "l2_tracker/events.h"
 
 namespace cryptonote {
 class core;
 class Blockchain;
 };  // namespace cryptonote
+
+namespace eth {
+struct currency_rate;
+}
 
 namespace pulse {
 using clock = std::chrono::system_clock;
@@ -130,6 +137,67 @@ std::optional<timings> get_round_timings(
 // block `top_block_hash`.  All of `msg` but its signature must be set.
 crypto::hash msg_signature_hash(
         cryptonote::hf hf, const crypto::hash& top_block_hash, const message& msg);
+
+// What a pulse validator knows when deciding whether to sign a block template's l2_height and
+// l2_reward.
+struct l2_reward_check {
+    uint64_t block_l2_height;
+    uint64_t block_l2_reward;
+    // The validator's L2 tracker's synced and safe heights.
+    uint64_t synced_height;
+    uint64_t safe_height;
+    // The network's L2_MAX_PRODUCER_LAG_BLOCKS.
+    uint64_t max_lag;
+    // The pool reward rate of the slot holding `block_l2_height`, if the validator has it.
+    std::optional<uint64_t> rate;
+    // The l2_reward range the block is allowed (Blockchain::l2_reward_range).
+    uint64_t min_reward;
+    uint64_t max_reward;
+};
+
+struct l2_reward_verdict {
+    enum class outcome {
+        accept,
+        above_synced,    // l2_height is above the validator's synced height
+        too_far_behind,  // l2_height is more than max_lag below the validator's safe height
+        rate_unknown,    // the validator doesn't have the rate of l2_height's slot
+        mismatch,        // l2_reward isn't `expected`
+    };
+    outcome result;
+    // The lowest l2_height accepted.
+    uint64_t min_l2_height = 0;
+    // The l2_reward the block must have: the rate clamped into the allowed range.  Set when the
+    // rate is known (`accept` and `mismatch`).
+    uint64_t expected = 0;
+};
+
+// Decides whether a pulse validator signs a block, as far as its l2_height and l2_reward go: the
+// l2_height must be no higher than the validator's synced height and no more than `max_lag` below
+// its safe height, and l2_reward must be exactly the rate of the slot holding the block's
+// l2_height, clamped into the allowed range (which is what an honest producer sets).
+l2_reward_verdict check_l2_reward(const l2_reward_check& check);
+
+// The l2_height part of check_l2_reward alone (ignoring the l2_reward fields), which is all of it
+// that applies from HF23, whose blocks have no l2_reward.
+l2_reward_verdict check_l2_height(const l2_reward_check& check);
+
+// Whether a pulse validator signs a block (whose l2_height is `block_l2_height`) including the pool
+// rate vote `vote`, given `reading`, the cryptonote::rate_context::token_readings for its reading
+// of the pool at that height's slot: only for an exact proposal of one of them (so 0 for a currency
+// the pool doesn't list, nothing for a token that is neither listed nor a currency, and never 0 for
+// a token that isn't a currency), for the block's own l2_height (which keeps a later proposal of
+// the same rate a different transaction).
+bool rate_proposal_acceptable(
+        const eth::event::PoolRateVote& vote,
+        uint64_t block_l2_height,
+        std::span<const eth::currency_rate> reading);
+
+// The pool rate votes that a pulse validator, given `reading` as for rate_proposal_acceptable,
+// adds to its mempool when a block at l2_height `block_l2_height` includes them: one per entry of
+// `reading`, for that l2_height.  The producer doesn't relay its
+// proposals, so this has to include every one it makes that rate_proposal_acceptable accepts.
+std::vector<eth::event::PoolRateVote> rate_proposal_candidates(
+        uint64_t block_l2_height, std::span<const eth::currency_rate> reading);
 
 }  // namespace pulse
 

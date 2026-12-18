@@ -51,7 +51,7 @@ message(STATUS "CMake version ${CMAKE_VERSION}")
 set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "macOS deployment target (Apple clang only)")
 
 project(oxen
-    VERSION 11.7.5
+    VERSION 12.0.0
     LANGUAGES CXX C)
 set(OXEN_RELEASE_CODENAME "Landing")
 # Version update notes:
@@ -280,6 +280,7 @@ check_submodule(external/libquic cmake/session-deps)
 check_submodule(external/session-sqlite SQLiteCpp cmake/session-deps)
 check_submodule(external/ethyl external/cpr external/json)
 check_submodule(external/bn256)
+check_submodule(external/blst)
 check_submodule(external/date)
 if(BUILD_TESTS)
   check_submodule(external/googletest)

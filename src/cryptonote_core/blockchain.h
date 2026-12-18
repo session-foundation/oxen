@@ -60,6 +60,7 @@ using io_service = io_context;
 #include "cryptonote_basic/cryptonote_basic.h"
 #include "cryptonote_basic/difficulty.h"
 #include "cryptonote_basic/verification_context.h"
+#include "cryptonote_core/currency_rates.h"
 #include "cryptonote_core/oxen_name_system.h"
 #include "cryptonote_protocol/cryptonote_protocol_defs.h"
 #include "cryptonote_tx_utils.h"
@@ -105,6 +106,61 @@ enum blockchain_db_sync_mode {
  * @return checkpoints data, empty span if there ain't any checkpoints for specific network type
  */
 using GetCheckpointsCallback = std::function<std::string_view(cryptonote::network_type network)>;
+
+// The reward rates of the block at `height` in `db`, by currency index, as `count` rates: its
+// l2_rates, with 0 for any currency it doesn't list (one created after it), and 0 for every
+// currency if the block is from before HF23.
+std::vector<oxen::uint128> block_rates(const BlockchainDB& db, uint64_t height, size_t count);
+
+// The pool reward of the block at `height` for each of `count` currencies, by currency index: the
+// lowest of its block_rates over the L2_REWARD_CONSENSUS_BLOCKS blocks before it, which must be in
+// `db`.  A rate in a block's header so first pays in the block after it: a decrease straight away,
+// an increase only once it has held for all of those blocks.
+std::vector<oxen::uint128> pool_rewards(const BlockchainDB& db, uint64_t height, size_t count);
+
+// The (consensus-required) SESH reward of the HF21/22 block at `height` in `db`: the smallest
+// l2_reward of the L2_REWARD_CONSENSUS_BLOCKS blocks before it, which must be in `db`; but
+// ETH_BLS_INITIAL_REWARD for the first L2_REWARD_CONSENSUS_BLOCKS blocks from HF21 (which don't
+// have that many HF21 blocks before them), and 0 before HF21.  Throws std::out_of_range if a block
+// it needs isn't in `db`.
+uint64_t eth_consensus_reward(const BlockchainDB& db, network_type nettype, uint64_t height);
+
+// A block's reward in one currency (see block_rewards)
+struct currency_block_reward {
+    eth::address token;
+    // The pool's rate in the block: its l2_rates entry (from HF23), or its l2_reward (HF21/22)
+    oxen::uint128 pool_emission;
+    // What the pool pays in the block: its pool_rewards (from HF23), or its eth_consensus_reward
+    // (HF21/22)
+    oxen::uint128 pool_reward;
+    // FOLD's fixed emission (from HF23); 0 otherwise
+    oxen::uint128 fixed_reward;
+    // What the block's reward split credited to wallets, and the carry after it, when the rewards
+    // database holds the block's record (see RewardsDB::block_record)
+    struct split_record {
+        oxen::uint128 credited;
+        oxen::uint128 carried;
+    };
+    std::optional<split_record> split;
+};
+
+// The reward of the block at `height` in `db`, by currency index: SESH's alone for an HF21/22
+// block, and from HF23 that of every currency in the block's l2_rates, each with the record in
+// `rewards`.  Throws std::out_of_range for a height that isn't in `db`, and std::invalid_argument
+// for one before HF21.
+std::vector<currency_block_reward> block_rewards(
+        const BlockchainDB& db, const RewardsDB& rewards, network_type nettype, uint64_t height);
+
+// Every currency's previous rate for the block at `height`, by currency index: the rate of the last
+// (in vote order) of `votes` for it that passed in the block before, if any, and otherwise its rate
+// in that block (block_rates).  `tokens` is every currency's token as of the block before, which
+// includes any currency a vote passing there created; `votes` are the SN list state's as of it.
+// Blockchain validation checks a block's rates against these.
+std::vector<oxen::uint128> previous_rates(
+        const BlockchainDB& db,
+        uint64_t height,
+        std::span<const eth::address> tokens,
+        const rate_votes& votes);
 
 /************************************************************************/
 /*                                                                      */
@@ -1209,6 +1265,14 @@ class Blockchain {
     bool is_node_removable(const eth::bls_public_key& bls_pubkey, bool liquidatable = false) const;
 
     /**
+     * @brief The same as the above, for the node with the given (Ed25519) service node pubkey, as
+     * the BLS12-381 removal signatures name it.  A node's presence in the contract (case 2) is
+     * looked up by the same pubkey, which is only possible once the L2 tracker has the contract's
+     * Ed25519 node list (from `allServiceNodeIDsV2()`).
+     */
+    bool is_node_removable(const crypto::public_key& sn_pubkey, bool liquidatable = false) const;
+
+    /**
      * @brief Returns true if the node is liquidatable -- that is, removable (see
      * `is_node_removable`) but not in the recently removed node removable-but-not-liquidating
      * waiting period.  (Liquidatable is always a subset of removable).
@@ -1216,25 +1280,16 @@ class Blockchain {
     bool is_node_liquidatable(const eth::bls_public_key& bls_pubkey) const {
         return is_node_removable(bls_pubkey, true);
     }
+    bool is_node_liquidatable(const crypto::public_key& sn_pubkey) const {
+        return is_node_removable(sn_pubkey, true);
+    }
 
-    /**
-     * @brief Get the sets of nodes that are removable or liquidatable from the L2 contract.
-     *
-     * @return unordered map of removable nodes.  A key being present (regardless of value)
-     * indicates the node is removable; the value being true indicates the node is also
-     * liquidatable.
-     *
-     * This function is effectively an enumerable version of
-     * `is_node_removable`/`is_node_liquidatable`: it returns all nodes in the recently removed
-     * list, plus all nodes that are in the contract but *not* in the current registered service
-     * node list.  See `is_node_removable` and `is_node_liquidatable` for more details on these
-     * conditions.
-     *
-     * TODO: create a batch removal mechanism using this to allow less churn/lower tx fees when
-     * there are multiple liquidatable or removable nodes.
-     */
-    std::unordered_map<eth::bls_public_key, bool> get_removable_nodes() const;
+  private:
+    // The implementation of is_node_removable, for a node named by its BN254 key or by its pubkey.
+    template <typename Key>
+    bool is_removable(const Key& key, bool liquidatable) const;
 
+  public:
     tx_memory_pool& tx_pool;
 
     // Brings the SN list (with the rewards) and ONS up to the top of the chain by replaying the
@@ -1248,6 +1303,27 @@ class Blockchain {
      *   sync height above the given value.  0 disables.
      */
     void max_sync_height(uint64_t max_height);
+
+    /**
+     * @brief returns the (consensus-required) minimum and maximum l2_reward values for a block of
+     * the given height.
+     *
+     * The caps are defined by allowing a maximum relative change from the previous block's
+     * l2_reward value, based on the L2_REWARD_MAX_{DE,IN}CREASE_DIVISOR constants.
+     *
+     * @param height the height of the block being checked; the previous block (height-1) must exist
+     * in the blockchain db.
+     *
+     * @returns pair of [min, max] l2_reward values, or [0,0] if this is not a ETH_BLS block height.
+     */
+    std::pair<uint64_t, uint64_t> l2_reward_range(uint64_t height) const;
+
+    /**
+     * @brief what the rates of the next block (at the current blockchain height) go by: each
+     * currency's token, from the rewards database, and its previous rate, its rate in the top
+     * block (block_rates).
+     */
+    rate_context next_block_rate_context();
 
 #ifndef IN_UNIT_TESTS
   private:
@@ -1621,35 +1697,6 @@ class Blockchain {
             uint64_t& base_reward,
             uint64_t already_generated_coins,
             hf version);
-
-    /**
-     * @brief returns the (consensus-required) calculated ETH reward for the next block.
-     *
-     * This uses the smallest `l2_reward` value of the last L2_REWARD_CONSENSUS_BLOCKS blocks before
-     * `height`.  Returns 0 if given a height before the feature::ETH_BLS hard fork; returns the
-     * hard-coded ETH_BLS_INITIAL_REWARD for the initial ETH_BLS blocks; throws if any of the
-     * previous L2_REWARD_CONSENSUS_BLOCKS blocks don't exist.
-     *
-     * @param height the height of the block to query; the L2_REWARD_CONSENSUS_BLOCKS before this
-     * height must exist in the blockchain db.
-     *
-     * @return the block reward that applies for the given height.
-     */
-    uint64_t eth_consensus_reward(uint64_t height) const;
-
-    /**
-     * @brief returns the (consensus-required) minimum and maximum l2_reward values for a block of
-     * the given height.
-     *
-     * The caps are defined by allowing a maximum relative change from the previous block's
-     * l2_reward value, based on the L2_REWARD_MAX_{DE,IN}CREASE_DIVISOR constants.
-     *
-     * @param height the height of the block being checked; the previous block (height-1) must exist
-     * in the blockchain db.
-     *
-     * @returns pair of [min, max] l2_reward values, or [0,0] if this is not a ETH_BLS block height.
-     */
-    std::pair<uint64_t, uint64_t> l2_reward_range(uint64_t height) const;
 
     /**
      * @brief reverts the blockchain to its previous state following a failed switch

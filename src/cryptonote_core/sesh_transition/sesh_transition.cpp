@@ -6,8 +6,8 @@
 #include <iterator>
 #include <ranges>
 
+#include "common/uint128.h"
 #include "crypto/crypto.h"
-#include "crypto/int-util.h"
 #include "cryptonote_basic/cryptonote_basic.h"
 #include "cryptonote_basic/cryptonote_basic_impl.h"
 #include "detail.h"
@@ -30,6 +30,10 @@ transition_context get_transition_context(network_type net, uint64_t top_block_h
     if (net == cryptonote::network_type::MAINNET) {
         result.staking_requirement = SESH_STAKING_REQUIREMENT;
         result.oxen_staking_requirement = OXEN_STAKING_REQUIREMENT;
+    } else if (
+            net == cryptonote::network_type::DEVNET || net == cryptonote::network_type::LOCALDEV) {
+        result.staking_requirement = SESH_STAKING_REQUIREMENT;
+        result.oxen_staking_requirement = OXEN_STAKING_REQUIREMENT_TESTNET;
     } else {
         result.staking_requirement = SESH_STAKING_REQUIREMENT_TESTNET;
         result.oxen_staking_requirement = OXEN_STAKING_REQUIREMENT_TESTNET;
@@ -44,14 +48,6 @@ transition_context get_transition_context(network_type net, uint64_t top_block_h
             result.transition_bonus = &testnet::transition_bonus;
             break;
 
-        case network_type::DEVNET:
-            result.addresses = &devnet::addresses;
-            result.proper_ed_keys = &devnet::proper_ed_keys;
-            result.bls_keys = &devnet::bls_keys;
-            result.conv_ratio = devnet::conv_ratio;
-            result.transition_bonus = &devnet::transition_bonus;
-            break;
-
         case network_type::MAINNET:
             result.addresses = &mainnet::addresses;
             result.proper_ed_keys = &mainnet::proper_ed_keys;
@@ -60,8 +56,18 @@ transition_context get_transition_context(network_type net, uint64_t top_block_h
             result.transition_bonus = &mainnet::transition_bonus;
             break;
 
+        // The local devnet's nodes and wallets, from utils/local-devnet/static-startup
+        case network_type::LOCALDEV:
+            result.addresses = &localdev::addresses;
+            result.proper_ed_keys = &localdev::proper_ed_keys;
+            result.bls_keys = &localdev::bls_keys;
+            result.conv_ratio = localdev::conv_ratio;
+            result.transition_bonus = &localdev::transition_bonus;
+            break;
+
+        // (The rebooted devnet has no nodes or balances before HF21 to transition)
+        case network_type::DEVNET: [[fallthrough]];
         case network_type::STAGENET: [[fallthrough]];
-        case network_type::LOCALDEV: [[fallthrough]];
         case network_type::FAKECHAIN: [[fallthrough]];
         case network_type::UNDEFINED:
 
@@ -131,7 +137,7 @@ static void dump_transition_outcome_csv(
     uint64_t total_staked_oxen = 0;
     for (auto it : snl_state.service_nodes_infos) {
         for (auto contrib_it : it.second->contributors) {
-            total_staked_oxen += contrib_it.amount;
+            total_staked_oxen += contrib_it.amount.to_u64();
         }
     }
 
@@ -166,7 +172,7 @@ static void dump_transition_outcome_csv(
             uint64_t total_staked_sesh = 0;
             for (auto node_it : node_list) {
                 for (auto contrib_it : node_it.sn_info->contributors)
-                    total_staked_sesh += contrib_it.amount;
+                    total_staked_sesh += contrib_it.amount.to_u64();
             }
             file.print("total_staked_sesh,{}\n", cryptonote::print_money(total_staked_sesh));
         }
@@ -280,7 +286,7 @@ static void dump_transition_outcome_csv(
             for (auto node_it : node_list) {
                 for (auto contrib_it : node_it.sn_info->contributors) {
                     if (contrib_it.ethereum_address == sorted_it.addr) {
-                        locked_tokens += contrib_it.amount;
+                        locked_tokens += contrib_it.amount.to_u64();
                     }
                 }
             }
@@ -445,9 +451,8 @@ void transition(
     const auto& remap_ed_keys = *context.proper_ed_keys;
     const auto& node_bls_keys = *context.bls_keys;
 
-    auto oxen_to_sesh = [&conv_ratio](const cryptonote::reward_money& oxen) {
-        uint64_t result = mul128_div64(oxen.to_coin(), conv_ratio.first, conv_ratio.second);
-        return result;
+    auto oxen_to_sesh = [&conv_ratio](const cryptonote::reward_money& amount) {
+        return (oxen::uint128{amount.to_coin()} * conv_ratio.first / conv_ratio.second).to_u64();
     };
 
     // We start out by finding the total amount of SESH owed to each ETH address: starting from the
@@ -606,7 +611,7 @@ void transition(
             // ratio while still being able to get reasonably close to the precise number.
             extra_ratio.emplace(
                     oxen_staking_requirement / 100'000'000,
-                    sni->staking_requirement / 100'000'000 + 1);
+                    sni->staking_requirement.to_u64() / 100'000'000 + 1);
 
             // The maximum OXEN contribution amount we have is just under 17500, which means in the
             // code below we could (as an intermediate step) end up calculating up to just under 7/6
@@ -644,8 +649,9 @@ void transition(
         }
 
         // Partially funded nodes at the time of transition just get dropped and will have to be
-        // re-registered via a SESH multi-contributor contract.
-        if (!sni->is_fully_funded()) {
+        // re-registered via a SESH multi-contributor contract.  (The records are those of the last
+        // HF20 state, so they are checked at its hard fork, not this block's.)
+        if (!sni->is_fully_funded(cryptonote::get_network_version(net, snl_state.height - 1))) {
             log::debug(
                     logcat,
                     "Node {} (ed) not transitioning because it is not fully funded",
@@ -670,7 +676,7 @@ void transition(
             }
 
             uint64_t sesh_required =
-                    contributor.amount * staking_ratio.first / staking_ratio.second;
+                    contributor.amount.to_u64() * staking_ratio.first / staking_ratio.second;
             if (extra_ratio)
                 sesh_required = sesh_required * extra_ratio->first / extra_ratio->second;
 
@@ -806,7 +812,7 @@ void transition(
             payment.amount = cryptonote::reward_money::from_coin(amt);
             rewards_payments[eth_addr] = payment;
         }
-        sql.add_sn_rewards(cryptonote::hf::hf21_eth, rewards_payments, /*rewards_payment=*/true);
+        sql.add_sn_rewards(cryptonote::hf::hf21_eth, rewards_payments);
     }
 
     // First, clear the old key image blacklist so we don't leave unconverted stakes locked
@@ -858,8 +864,8 @@ void transition(
             auto& s = add_result.locked_stakes.emplace_back();
             s.sn = crypto::ed25519_public_key{it.pkey};
             s.addr = contrib.ethereum_address;
-            s.amount = cryptonote::reward_money::from_coin(contrib.amount);
-            s.liquidation = cryptonote::reward_money{};
+            s.amount = contrib.amount;
+            s.liquidation = 0;
             s.block_height = static_cast<uint32_t>(snl_state.height);
             s.tx_index = synthetic_tx_index++;
             s.contributor_index = static_cast<uint32_t>(contrib_index);

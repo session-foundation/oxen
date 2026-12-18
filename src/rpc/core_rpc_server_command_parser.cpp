@@ -454,6 +454,10 @@ void parse_request(GET_ACCRUED_REWARDS& rpc, rpc_input in) {
     get_values(in, "addresses", rpc.request.addresses);
 }
 
+void parse_request(GET_BLOCK_REWARDS& rpc, rpc_input in) {
+    get_values(in, "height", rpc.request.height);
+}
+
 void parse_request(GET_ACCRUED_BATCHED_EARNINGS& rpc, rpc_input in) {
     rpc.request.oxen10_compat = true;
     get_values(in, "addresses", rpc.request.addresses);
@@ -540,6 +544,19 @@ void parse_request(GET_SERVICE_NODE_REGISTRATION_CMD& cmd, rpc_input in) {
 
 void parse_request(BLS_REWARDS_REQUEST& cmd, rpc_input in) {
     get_values(in, "address", required{cmd.request.address}, "height", cmd.request.height);
+}
+
+void parse_request(BLS381_REWARDS_REQUEST& cmd, rpc_input in) {
+    get_values(in, "address", required{cmd.request.address}, "height", cmd.request.height);
+}
+
+void parse_request(BLS381_EXIT_REQUEST& cmd, rpc_input in) {
+    get_values(
+            in,
+            "liquidate",
+            required{cmd.request.liquidate},
+            "pubkey",
+            required{cmd.request.pubkey});
 }
 
 void parse_request(BLS_EXIT_LIQUIDATION_LIST& cmd, rpc_input in) {

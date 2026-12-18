@@ -438,7 +438,8 @@ void quorum_cop::process_quorums(cryptonote::block const& block) {
                             const auto& node_key = worker_it->pubkey;
                             const auto& info = *worker_it->info;
 
-                            if (!info.can_be_voted_on(m_obligations_height))
+                            if (!info.can_be_voted_on(
+                                        obligations_height_hf_version, m_obligations_height))
                                 continue;
 
                             auto test_results = check_service_node(
@@ -527,7 +528,7 @@ void quorum_cop::process_quorums(cryptonote::block const& block) {
                                             quorum->workers[node_index]);
                                     vote_for_state = new_state::deregister;  // Credit ran out!
                                 } else {
-                                    if (credit >= netconf.BLOCKS_IN(DECOMMISSION_MINIMUM)) {
+                                    if (credit >= DECOMMISSION_MINIMUM) {
                                         vote_for_state = new_state::decommission;
                                         log::debug(
                                                 logcat,
@@ -547,7 +548,7 @@ void quorum_cop::process_quorums(cryptonote::block const& block) {
                                                 "voting to deregister",
                                                 quorum->workers[node_index],
                                                 credit,
-                                                netconf.BLOCKS_IN(DECOMMISSION_MINIMUM));
+                                                DECOMMISSION_MINIMUM);
                                     }
                                 }
                             }
@@ -559,7 +560,7 @@ void quorum_cop::process_quorums(cryptonote::block const& block) {
                                         netconf.HARDFORK_DEREGISTRATION_GRACE_PERIOD &&
                                 // 0 stake is a HF21 zombie, so don't apply the grace period.  (Can
                                 // remove this after the HF21 is passed and dust settled).
-                                info.staking_requirement) {
+                                info.staking_requirement > 0) {
                                 log::debug(
                                         logcat,
                                         "Decommissioned service node {} is still not passing "
@@ -570,8 +571,9 @@ void quorum_cop::process_quorums(cryptonote::block const& block) {
                                 continue;
                             }
 
-                            if (info.is_active() && (vote_for_state == new_state::deregister ||
-                                                     vote_for_state == new_state::decommission)) {
+                            if (info.is_active(obligations_height_hf_version) &&
+                                (vote_for_state == new_state::deregister ||
+                                 vote_for_state == new_state::decommission)) {
                                 if (++deactivate_count > netconf.MAX_DEACTIVATE_PER_BLOCK) {
                                     log::debug(
                                             logcat,
@@ -619,13 +621,15 @@ void quorum_cop::process_quorums(cryptonote::block const& block) {
                                 m_core.service_node_list.get_service_node_list_state({my_keys.pub});
                         if (states_array.size()) {
                             const auto& info = *states_array[0].info;
-                            if (info.can_be_voted_on(m_obligations_height)) {
+                            if (info.can_be_voted_on(
+                                        obligations_height_hf_version, m_obligations_height)) {
                                 tested_myself_once_per_block = true;
                                 auto my_test_results = check_service_node(
                                         obligations_height_hf_version, my_keys.pub, info);
                                 const bool print_failings =
                                         info.is_decommissioned() ||
-                                        (info.is_active() && !my_test_results.passed() &&
+                                        (info.is_active(obligations_height_hf_version) &&
+                                         !my_test_results.passed() &&
                                          // Don't warn uptime proofs if the daemon is just recently
                                          // started and is candidate for testing (i.e. restarting
                                          // the daemon)
@@ -951,7 +955,7 @@ int64_t quorum_cop::calculate_decommission_credit(
     // otherwise we need to know how long since it last become active until now (or 0 if not staked
     // yet).
     int64_t blocks_up;
-    if (!info.is_fully_funded())
+    if (!info.is_fully_funded(cryptonote::get_network_version(nettype, current_height)))
         blocks_up = 0;
     else if (info.is_decommissioned())  // decommissioned; the negative of active_since_height tells
                                         // us when the period leading up to the current decommission
@@ -963,12 +967,11 @@ int64_t quorum_cop::calculate_decommission_credit(
     // Now we calculate the credit at last commission plus any credit earned from being up for
     // `blocks_up` blocks since
     int64_t credit = info.recommission_credit;
-    auto& conf = get_config(nettype);
     if (blocks_up > 0)
-        credit += blocks_up * conf.BLOCKS_IN(DECOMMISSION_CREDIT_PER_DAY) / conf.BLOCKS_PER_DAY();
+        credit += decommission_credit_earned(blocks_up);
 
-    if (int max = conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT); credit > max)
-        credit = max;  // Cap the available decommission credit blocks at the max allowed
+    if (credit > DECOMMISSION_MAX_CREDIT)
+        credit = DECOMMISSION_MAX_CREDIT;
 
     // If currently decommissioned, remove any used credits used for the current downtime
     if (info.is_decommissioned())

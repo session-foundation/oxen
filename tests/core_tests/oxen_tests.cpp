@@ -415,7 +415,7 @@ bool oxen_history_window_reorg_rewards::generate(std::vector<test_event_entry>& 
   fork.add_n_blocks(30);
 
   // Service nodes by pubkey, with the parts of their state that their rewards and the chain decide
-  using sn_summary = std::tuple<uint64_t, uint64_t, uint64_t, uint32_t, uint64_t>;
+  using sn_summary = std::tuple<uint64_t, uint64_t, uint64_t, uint32_t, oxen::uint128>;
   const auto summarize = [](const service_nodes::service_node_info& info) {
     return sn_summary{
         info.registration_height,
@@ -464,9 +464,9 @@ bool oxen_history_window_reorg_rewards::generate(std::vector<test_event_entry>& 
   return true;
 }
 
-// NOTE: - A node asked to keep a quorum history (--store-quorum-history) keeps the quorums of every
-// height from then on as rows of the blockchain database, which historic lookups read; before
-// that, only the few before each stored state that consensus needs are kept.
+// NOTE: - A node set to keep the full history (--full-history) keeps the quorums of every height
+// from then on as rows of the blockchain database, which historic lookups read; before that, only
+// the few before each stored state that consensus needs are kept.
 bool oxen_quorum_history::generate(std::vector<test_event_entry>& events)
 {
   auto hard_forks = oxen_generate_hard_fork_table(hf::hf15_ons);
@@ -479,7 +479,7 @@ bool oxen_quorum_history::generate(std::vector<test_event_entry>& events)
   const uint64_t enabled = gen.height();
   oxen_register_callback(events, "enable_quorum_history", [](cryptonote::core &c, size_t ev_index)
   {
-    c.service_node_list.set_quorum_history_storage(1);
+    c.service_node_list.set_full_history(true);
     return true;
   });
   gen.add_n_blocks(400);
@@ -505,6 +505,17 @@ bool oxen_quorum_history::generate(std::vector<test_event_entry>& events)
       for (uint64_t h = enabled + 1; h < top; h++) {
         if (!db.get_service_node_archive(h)) {
           oxen::log::error(logcat, "[{}] no stored quorums at height {} (history from {} to {})", perr_context, h, enabled + 1, top);
+          return false;
+        }
+      }
+      // The quorums stored for each height don't replace the full state stored at a snapshot
+      // height, so the newest snapshot below the top can still be restored from.
+      if (db.sqlite_database()) {
+        const uint64_t snapshot = (top - 1) - (top - 1) % service_nodes::STATE_SNAPSHOT_INTERVAL;
+        auto newest = db.get_newest_full_service_node_archive(top - 1);
+        if (!newest || newest->first != snapshot) {
+          oxen::log::error(logcat, "[{}] newest full state below {} is at {}, not {}", perr_context, top,
+              newest ? std::to_string(newest->first) : "none", snapshot);
           return false;
         }
       }
@@ -562,7 +573,7 @@ bool oxen_state_change_missing_quorum::generate(std::vector<test_event_entry>& e
   const auto block = gen.blocks()[block_height].block;
   const auto late_block = gen.blocks()[quorum_height + service_nodes::VOTE_LIFETIME].block;
 
-  using sn_summary = std::tuple<uint64_t, int64_t, uint64_t, uint32_t, uint64_t, uint64_t>;
+  using sn_summary = std::tuple<uint64_t, int64_t, uint64_t, uint32_t, oxen::uint128, uint64_t>;
   const auto summarize = [](const service_nodes::service_node_info& info) {
     return sn_summary{
         info.registration_height,
@@ -839,7 +850,7 @@ bool oxen_core_block_reward_unpenalized_pre_pulse::generate(std::vector<test_eve
     txs.push_back(gen.create_and_add_big_tx(gen.first_miner_, dummy.get_keys().m_account_address, 95000, MK_COINS(5)));
 
   gen.create_and_add_next_block(txs);
-  uint64_t unpenalized_block_reward     = cryptonote::block_reward_unpenalized_formula_v8(gen.height());
+  uint64_t unpenalized_block_reward     = cryptonote::block_reward_unpenalized_formula_v8(cryptonote::network_type::FAKECHAIN, gen.height());
   uint64_t expected_service_node_reward = cryptonote::service_node_reward_formula(unpenalized_block_reward, newest_hf);
 
   oxen_register_callback(events, "check_block_rewards", [unpenalized_block_reward, expected_service_node_reward](cryptonote::core &c, size_t ev_index)
@@ -950,6 +961,7 @@ bool oxen_core_fee_burning::generate(std::vector<test_event_entry>& events)
 
   {
     oxen_block_reward_context ctx{};
+    ctx.nettype = cryptonote::network_type::FAKECHAIN;
     ctx.height = gen.blocks().back().block.get_height();
     ctx.fee = send_fee_burn[0][1] + send_fee_burn[1][1] - send_fee_burn[0][2] - send_fee_burn[1][2];
     block_reward_parts reward_parts;
@@ -3726,7 +3738,7 @@ bool oxen_pulse_non_participating_validator::generate(std::vector<test_event_ent
 
     service_nodes::quorum quorum = {};
     {
-      std::vector<service_nodes::pubkey_and_sninfo> active_snode_list = params.prev.service_node_state.active_service_nodes_infos();
+      std::vector<service_nodes::pubkey_and_sninfo> active_snode_list = params.prev.service_node_state.active_service_nodes_infos(params.hf_version);
       std::vector<crypto::hash> entropy = service_nodes::get_pulse_entropy_for_next_block(
               gen.db_,
               params.hf_version,

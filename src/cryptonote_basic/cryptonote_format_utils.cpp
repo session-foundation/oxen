@@ -685,7 +685,9 @@ bool add_service_node_state_change_to_tx_extra(
         const tx_extra_service_node_state_change& state_change,
         const hf hf_version) {
     tx_extra_field field;
-    if (hf_version < hf::hf12_checkpointing) {
+    if (hf_version >= hf::hf12_checkpointing) {
+        field = state_change;
+    } else {
         if (state_change.state != service_nodes::new_state::deregister) {
             log::error(
                     logcat,
@@ -695,8 +697,6 @@ bool add_service_node_state_change_to_tx_extra(
             return false;
         }
         field = tx_extra_service_node_deregister_old{state_change};
-    } else {
-        field = state_change;
     }
 
     bool r = add_tx_extra_field_to_tx_extra(tx_extra, field);
@@ -922,55 +922,24 @@ bool add_burned_amount_to_tx_extra(std::vector<uint8_t>& tx_extra, uint64_t burn
 }
 //---------------------------------------------------------------
 bool add_l2_event_to_tx_extra(
-        std::vector<uint8_t>& tx_extra, const eth::event::NewServiceNodeV2& new_service_node) {
-    tx_extra_field field = new_service_node;
-    if (!add_tx_extra_field_to_tx_extra(tx_extra, field)) {
-        log::info(logcat, "failed to serialize tx extra for new service node transaction");
-        return false;
-    }
-    return true;
-}
-//---------------------------------------------------------------
-bool add_l2_event_to_tx_extra(
-        std::vector<uint8_t>& tx_extra, const eth::event::ServiceNodeExitRequest& exit_request) {
-    tx_extra_field field = exit_request;
-    if (!add_tx_extra_field_to_tx_extra(tx_extra, field)) {
-        log::info(
-                logcat, "failed to serialize tx extra for service node leave request transaction");
-        return false;
-    }
-    return true;
-}
-//---------------------------------------------------------------
-bool add_l2_event_to_tx_extra(
-        std::vector<uint8_t>& tx_extra, const eth::event::ServiceNodeExit& exit_data) {
-    tx_extra_field field = exit_data;
-    if (!add_tx_extra_field_to_tx_extra(tx_extra, field)) {
-        log::info(logcat, "failed to serialize tx extra for service node exit transaction");
-        return false;
-    }
-    return true;
-}
-//---------------------------------------------------------------
-bool add_l2_event_to_tx_extra(
-        std::vector<uint8_t>& tx_extra, const eth::event::StakingRequirementUpdated& req_data) {
-    tx_extra_field field = req_data;
-    if (!add_tx_extra_field_to_tx_extra(tx_extra, field)) {
-        log::info(
-                logcat, "failed to serialize tx extra for staking requirement update transaction");
-        return false;
-    }
-    return true;
-}
-//---------------------------------------------------------------
-bool add_l2_event_to_tx_extra(
-        std::vector<uint8_t>& tx_extra, const eth::event::ServiceNodePurge& purge_data) {
-    tx_extra_field field = purge_data;
-    if (!add_tx_extra_field_to_tx_extra(tx_extra, field)) {
-        log::info(logcat, "failed to serialize tx extra for service node purge transaction");
-        return false;
-    }
-    return true;
+        std::vector<uint8_t>& tx_extra, const eth::event::StateChangeVariant& event) {
+    return std::visit(
+            [&tx_extra]<typename Event>(const Event& e) {
+                if constexpr (std::is_same_v<Event, std::monostate>) {
+                    return false;
+                } else {
+                    tx_extra_field field = e;
+                    if (!add_tx_extra_field_to_tx_extra(tx_extra, field)) {
+                        log::info(
+                                logcat,
+                                "failed to serialize tx extra for L2 {} transaction",
+                                Event::description);
+                        return false;
+                    }
+                    return true;
+                }
+            },
+            event);
 }
 //---------------------------------------------------------------
 bool get_inputs_money_amount(const transaction& tx, uint64_t& money) {
@@ -1202,7 +1171,10 @@ void get_blob_hash(const std::string_view blob, crypto::hash& res) {
 }
 //---------------------------------------------------------------
 std::string print_money(uint64_t amount, strip_zeros strip_z, size_t decimal_point) {
-    std::string s = std::to_string(amount);
+    return print_money(oxen::uint128{amount}, strip_z, decimal_point);
+}
+std::string print_money(const oxen::uint128& amount, strip_zeros strip_z, size_t decimal_point) {
+    std::string s = fmt::format("{}", amount);
     if (s.size() < decimal_point + 1) {
         s.insert(0, decimal_point + 1 - s.size(), '0');
     }
@@ -1217,6 +1189,9 @@ std::string print_money(uint64_t amount, strip_zeros strip_z, size_t decimal_poi
 }
 //---------------------------------------------------------------
 std::string format_money(uint64_t amount, strip_zeros strip_z, size_t decimal_point) {
+    return format_money(oxen::uint128{amount}, strip_z, decimal_point);
+}
+std::string format_money(const oxen::uint128& amount, strip_zeros strip_z, size_t decimal_point) {
     auto value = print_money(amount, strip_z, decimal_point);
     value += ' ';
     value += get_unit();

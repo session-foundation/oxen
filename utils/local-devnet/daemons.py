@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 
+import os
 import sys
 import random
 import requests
@@ -41,10 +42,25 @@ class RPCFailed(RuntimeError):
         self.json = json
         super().__init__(self.message)
 
+def rpc_amount(value):
+    """An amount from oxend's RPC: a number, or (for the 128-bit amounts) a "0x" hex string."""
+    return int(value, 16) if isinstance(value, str) else value
+
+
+def header_rates(header):
+    """A block header's pool rates, {lowercase token address: rate}: a currency at rate 0, and every
+    currency before HF23, has no entry."""
+    return {token.lower(): rpc_amount(rate) for token, rate in header.get('l2_rates', {}).items()}
+
+
 class AccruedRewards:
     def __init__(self):
         self.address = ""
+        # An OXEN address's accrued batch amount, or an ETH address's claimable amount in the token
+        # asked for
         self.balance = 0
+        # An ETH address's claimable amount by token address (lower case)
+        self.amounts = {}
 
 class RPCDaemon:
     def __init__(self, name):
@@ -160,6 +176,7 @@ class DaemonKeys:
         self.x25519_pubkey = None
         self.ed25519_pubkey = None
         self.bls_pubkey = None
+        self.bls381_pubkey = None
 
 class Daemon(RPCDaemon):
     base_args = ('--dev-allow-local-ips', '--fixed-difficulty=1', '--localdev', '--non-interactive')
@@ -170,7 +187,8 @@ class Daemon(RPCDaemon):
             name=None,
             datadir=None,
             service_node=False,
-            log_level=3,
+            log_level=os.environ.get('OXEND_LOG_LEVEL', 3),
+            extra_args=(),
             peers=()):
         self.rpc_port = rpc_port or next_port()
         if name is None:
@@ -184,6 +202,7 @@ class Daemon(RPCDaemon):
         self.peers     = []
         self.keys      = None
         self.datadir   = '{}/oxen-{}'.format(datadir or '.', self.rpc_port)
+        self.service_node = service_node
 
         self.args = [oxend] + list(self.__class__.base_args)
         self.args += (
@@ -196,6 +215,7 @@ class Daemon(RPCDaemon):
                 '--quorumnet-port={}'.format(self.qnet_port),
                 '--l2-provider={}'.format("http://127.0.0.1:8545"),
                 '--l2-refresh=1',
+                *extra_args,
                 )
 
         for d in peers:
@@ -249,22 +269,20 @@ class Daemon(RPCDaemon):
     def height(self):
         return self.rpc("/get_height").json()["height"]
 
-    def get_staking_requirement(self):
-        rpc_result = self.json_rpc("get_staking_requirement").json()
-        if rpc_result["result"]["status"] != "OK":
-            raise RPCFailed(rpc_result)
-        result = rpc_result["result"]["staking_requirement"]
-        return result
-
     def txpool_hashes(self):
         return [x['id_hash'] for x in self.rpc("/get_transaction_pool").json()['transactions']]
 
-    def ping(self, *, storage=True, lokinet=True):
-        """Sends fake storage server and lokinet pings to the running oxend"""
+    def ping(self, *, storage=True, lokinet=True, session_router=True):
+        """Sends fake storage server, lokinet and session router pings to the running oxend"""
+        # Each reports its service's current major version with a high minor and patch, so that the
+        # pings stay above oxend's minimum versions as those get bumped within a major version.
+        pubkey = self.get_service_keys().ed25519_pubkey
         if storage:
-            self.json_rpc("storage_server_ping", { "version": [2, 5, 0], "https_port": 0, "omq_port": 0, "pubkey_ed25519": self.get_service_keys().ed25519_pubkey})
+            self.json_rpc("storage_server_ping", { "version": [2, 99, 99], "https_port": 0, "omq_port": 0, "pubkey_ed25519": pubkey})
         if lokinet:
-            self.json_rpc("lokinet_ping", { "version": [9,9,9] })
+            self.json_rpc("lokinet_ping", { "version": [0, 99, 99], "pubkey_ed25519": pubkey })
+        if session_router:
+            self.json_rpc("session_router_ping", { "version": [1, 99, 99], "pubkey_ed25519": pubkey })
 
     def send_uptime_proof(self):
         """Triggerst test uptime proof"""
@@ -283,6 +301,7 @@ class Daemon(RPCDaemon):
             self.keys.x25519_pubkey  = json["service_node_x25519_pubkey"]
             self.keys.ed25519_pubkey = json["service_node_ed25519_pubkey"]
             self.keys.bls_pubkey     = json["service_node_bls_pubkey"]
+            self.keys.bls381_pubkey  = json["service_node_bls381_pubkey"]
         return self.keys
 
     def sn_status(self):
@@ -306,14 +325,32 @@ class Daemon(RPCDaemon):
     def get_exit_liquidation_request(self, ed25519_pubkey, liquidate=False):
         return self.json_rpc("bls_exit_liquidation_request", {"pubkey": ed25519_pubkey, "liquidate": liquidate}, timeout=1000).json()
 
-    def get_accrued_rewards(self, addresses: list[eth_typing.evm.ChecksumAddress]) -> list[AccruedRewards]:
+    def get_bls381_rewards(self, address: eth_typing.evm.ChecksumAddress) -> dict:
+        return self.json_rpc("bls381_rewards_request", {"address": address}, timeout=1000).json()
+
+    def get_bls381_exit_request(self, ed25519_pubkey, liquidate=False):
+        return self.json_rpc("bls381_exit_request", {"pubkey": ed25519_pubkey, "liquidate": liquidate}, timeout=1000).json()
+
+    def get_accrued_rewards(self, addresses: list[eth_typing.evm.ChecksumAddress], token=None) -> list[AccruedRewards]:
+        """The accrued rewards of `addresses`.  An ETH address's entry has its values by token; its
+        `balance` is the claimable amount in `token`, which may be omitted while the entry has at
+        most one token (as before HF23, when SESH is the only one)."""
         json                         = self.json_rpc("get_accrued_rewards", {"addresses": addresses}).json()
         balance_array                = json['result']['balances']
         result: list[AccruedRewards] = []
-        for address, balance in balance_array.items():
+        for entry in balance_array:
             item         = AccruedRewards()
-            item.address = address
-            item.balance = balance
+            item.address = entry['address']
+            if 'amounts' in entry:
+                item.amounts = {t.lower(): rpc_amount(v['claimable']) for t, v in entry['amounts'].items()}
+                if token is not None:
+                    item.balance = item.amounts.get(token.lower(), 0)
+                elif len(item.amounts) <= 1:
+                    item.balance = next(iter(item.amounts.values()), 0)
+                else:
+                    raise RuntimeError(f"{item.address} has rewards in {len(item.amounts)} tokens; say which")
+            else:
+                item.balance = entry['amount']
             result.append(item)
         return result
 

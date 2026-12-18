@@ -6,6 +6,7 @@
 #include "common/formattable.h"
 #include "common/lock.h"
 #include "common/random.h"
+#include "common/uint128_format.h"
 #include "cryptonote_basic/cryptonote_basic.h"
 #include "cryptonote_basic/hardfork.h"
 #include "cryptonote_config.h"
@@ -299,6 +300,24 @@ namespace {
         round_state goto_preparing_for_next_round();
         round_state goto_wait_for_next_block_and_clear_round_data();
 
+        // Whether an HF23+ block template's l2_rates are exactly those that `rates` expects for
+        // `reading`, the pool's reading at its l2_height (logging why not).
+        bool l2_rates_acceptable(
+                const cryptonote::block& block,
+                std::span<const eth::currency_rate> reading,
+                const cryptonote::rate_context& rates);
+
+        // Adds to our mempool (not relayed) the pool rate votes that an HF23+ block template
+        // includes and that are rate_proposal_candidates for `reading`, the token_readings for
+        // the pool's reading at its l2_height: the producer makes them itself and doesn't relay
+        // them, so these are what it can include that we would sign.
+        void add_rate_proposals_to_pool(
+                const cryptonote::block& block, std::span<const eth::currency_rate> reading);
+
+        // Whether the block template's l2_height and l2_reward pass check_l2_reward (logging why
+        // not, if not).
+        bool l2_reward_acceptable(const cryptonote::block& block);
+
         crypto::hash last_wait_log_hash = {}, last_timing_log_hash = {};
         round_state wait_for_next_block();
 
@@ -378,15 +397,15 @@ crypto::hash msg_signature_hash(
             // were set: 16 bits before HF23 (as nodes from before bitset_t was widened sign and
             // check it), the full bitset_t from HF23 on.
             const bitset_t bitset = msg.get<message_type::handshake_bitset>();
-            if (hf < cryptonote::hf::hf23_larger_pulse) {
+            if (hf >= cryptonote::hf::hf23_fold) {
+                auto buf = tools::memcpy_le(bitset, top_block_hash, msg.quorum_position, msg.round);
+                result = blake2b_hash(buf.data(), buf.size());
+            } else {
                 auto buf = tools::memcpy_le(
                         static_cast<uint16_t>(bitset),
                         top_block_hash,
                         msg.quorum_position,
                         msg.round);
-                result = blake2b_hash(buf.data(), buf.size());
-            } else {
-                auto buf = tools::memcpy_le(bitset, top_block_hash, msg.quorum_position, msg.round);
                 result = blake2b_hash(buf.data(), buf.size());
             }
         } break;
@@ -427,6 +446,56 @@ crypto::hash msg_signature_hash(
     }
 
     return result;
+}
+
+l2_reward_verdict check_l2_height(const l2_reward_check& c) {
+    using outcome = l2_reward_verdict::outcome;
+    l2_reward_verdict v{};
+    v.min_l2_height = c.safe_height - std::min(c.safe_height, c.max_lag);
+    if (c.block_l2_height > c.synced_height)
+        v.result = outcome::above_synced;
+    else if (c.block_l2_height < v.min_l2_height)
+        v.result = outcome::too_far_behind;
+    else
+        v.result = outcome::accept;
+    return v;
+}
+
+bool rate_proposal_acceptable(
+        const eth::event::PoolRateVote& vote,
+        uint64_t block_l2_height,
+        std::span<const eth::currency_rate> reading) {
+    if (vote.l2_height != block_l2_height)
+        return false;
+    auto it = std::find_if(
+            reading.begin(), reading.end(), [&](const auto& r) { return r.token == vote.token; });
+    return it != reading.end() && it->per_block == vote.rate;
+}
+
+std::vector<eth::event::PoolRateVote> rate_proposal_candidates(
+        uint64_t block_l2_height, std::span<const eth::currency_rate> reading) {
+    std::vector<eth::event::PoolRateVote> votes;
+    votes.reserve(reading.size());
+    for (const auto& [token, rate] : reading) {
+        auto& vote = votes.emplace_back(block_l2_height);
+        vote.token = token;
+        vote.rate = rate;
+    }
+    return votes;
+}
+
+l2_reward_verdict check_l2_reward(const l2_reward_check& c) {
+    using outcome = l2_reward_verdict::outcome;
+    l2_reward_verdict v = check_l2_height(c);
+    if (v.result != outcome::accept)
+        return v;
+    if (!c.rate)
+        v.result = outcome::rate_unknown;
+    else {
+        v.expected = std::clamp(*c.rate, c.min_reward, c.max_reward);
+        v.result = c.block_l2_reward == v.expected ? outcome::accept : outcome::mismatch;
+    }
+    return v;
 }
 
 namespace {
@@ -1788,7 +1857,7 @@ namespace {
         }
 
         std::shared_ptr<const service_nodes::service_node_info> info = list_state[0].info;
-        if (!info->is_active()) {
+        if (!info->is_active(curr_block.hardfork)) {
             log::warning(
                     logcat,
                     "{}Block producer (us) is not an active service node, waiting until next round",
@@ -1860,6 +1929,131 @@ namespace {
         return goto_preparing_for_next_round();
     }
 
+    bool pulse_impl::l2_reward_acceptable(const cryptonote::block& block) {
+        const auto& l2 = core.l2_tracker();
+        const auto l2_heights = l2.get_l2_heights();
+        const bool l2_rates = block.major_version >= cryptonote::feature::CURRENCY_RATES;
+        uint64_t min_reward = 0, max_reward = 0;
+        std::optional<uint64_t> rate;
+        if (!l2_rates) {
+            try {
+                std::tie(min_reward, max_reward) =
+                        core.blockchain.l2_reward_range(block.get_height());
+            } catch (const std::exception& e) {
+                log::warning(
+                        logcat,
+                        "{}Rejecting block: unable to determine the allowed l2_reward range: {}",
+                        *this,
+                        e.what());
+                return false;
+            }
+            rate = l2.get_reward_rate(block.l2_height);
+        }
+
+        const uint64_t max_lag = core.get_net_config().L2_MAX_PRODUCER_LAG_BLOCKS;
+        const uint64_t safe_height = l2.get_safe_height();
+        const auto verdict = (l2_rates ? check_l2_height : check_l2_reward)({
+                .block_l2_height = block.l2_height,
+                .block_l2_reward = block.l2_reward,
+                .synced_height = l2_heights.synced,
+                .safe_height = safe_height,
+                .max_lag = max_lag,
+                .rate = rate,
+                .min_reward = min_reward,
+                .max_reward = max_reward,
+        });
+
+        using outcome = l2_reward_verdict::outcome;
+        switch (verdict.result) {
+            case outcome::accept: return true;
+            case outcome::above_synced:
+                log::error(
+                        logcat,
+                        "{}Pulse block template uses L2 height {} which is not synced in the L2 "
+                        "tracker yet. The L2 tracker's current latest/synced height is {}/{}",
+                        *this,
+                        block.l2_height,
+                        l2_heights.latest,
+                        l2_heights.synced);
+                break;
+            case outcome::too_far_behind:
+                log::warning(
+                        logcat,
+                        "{}Rejecting block: its L2 height {} is more than {} blocks below our safe "
+                        "L2 height {} (the lowest accepted is {})",
+                        *this,
+                        block.l2_height,
+                        max_lag,
+                        safe_height,
+                        verdict.min_l2_height);
+                break;
+            case outcome::rate_unknown:
+                log::warning(
+                        logcat,
+                        "{}Rejecting block: the L2 reward rate for its L2 height {} is not "
+                        "available to check its l2_reward {}",
+                        *this,
+                        block.l2_height,
+                        block.l2_reward);
+                break;
+            case outcome::mismatch:
+                log::warning(
+                        logcat,
+                        "{}Rejecting block: l2_reward {} does not match the expected value {} (the "
+                        "reward rate {} at its L2 height {}, clamped into [{}, {}])",
+                        *this,
+                        block.l2_reward,
+                        verdict.expected,
+                        *rate,
+                        block.l2_height,
+                        min_reward,
+                        max_reward);
+                break;
+        }
+        return false;
+    }
+
+    void pulse_impl::add_rate_proposals_to_pool(
+            const cryptonote::block& block, std::span<const eth::currency_rate> reading) {
+        const auto eth_txs = std::span{block.tx_hashes}.first(
+                std::min<size_t>(block.tx_eth_count, block.tx_hashes.size()));
+        auto& pool = core.blockchain.tx_pool;
+        for (const auto& vote : rate_proposal_candidates(block.l2_height, reading)) {
+            auto tx = eth::make_event_tx(block.major_version, vote);
+            const auto txid = cryptonote::get_transaction_hash(tx);
+            if (std::find(eth_txs.begin(), eth_txs.end(), txid) == eth_txs.end() ||
+                pool.have_tx(txid))
+                continue;
+            cryptonote::tx_verification_context tvc{};
+            if (!pool.add_tx(
+                        tx, tvc, cryptonote::tx_pool_options::new_tx(true), block.major_version))
+                log::warning(
+                        logcat,
+                        "{}Failed to add the block's proposal {} to our mempool: {}",
+                        *this,
+                        vote.to_string(),
+                        cryptonote::print_tx_verification_context(tvc));
+        }
+    }
+
+    bool pulse_impl::l2_rates_acceptable(
+            const cryptonote::block& block,
+            std::span<const eth::currency_rate> reading,
+            const cryptonote::rate_context& rates) {
+        const auto expected = rates.expected_rates(reading);
+        if (block.l2_rates == expected)
+            return true;
+        log::warning(
+                logcat,
+                "{}Rejecting block: its l2_rates [{}] are not the expected [{}] for the reading at "
+                "its L2 height {}",
+                *this,
+                fmt::join(block.l2_rates, " "),
+                fmt::join(expected, " "),
+                block.l2_height);
+        return false;
+    }
+
     round_state pulse_impl::wait_for_block_template() {
         handle_messages_received_early_for(transient.wait_for_block_template.stage);
         const auto& stage = transient.wait_for_block_template.stage;
@@ -1875,19 +2069,8 @@ namespace {
                 // eth state change transactions by making sure we have them in our pool *and* that
                 // we have the indicated state change in our L2 tracker.
                 if (block.major_version >= cryptonote::feature::ETH_BLS) {
-                    eth::L2Tracker::L2Heights l2_heights = core.l2_tracker().get_l2_heights();
-                    if (l2_heights.synced < block.l2_height) {
-                        log::error(
-                                logcat,
-                                "{}Pulse block template uses L2 height {} which is not synced in "
-                                "the L2 tracker yet. The L2 tracker's current latest/synced height "
-                                "is {}/{}",
-                                *this,
-                                block.l2_height,
-                                l2_heights.latest,
-                                l2_heights.synced);
+                    if (!l2_reward_acceptable(block))
                         return goto_preparing_for_next_round();
-                    }
 
                     if (block.tx_eth_count > block.tx_hashes.size()) {
                         log::warning(
@@ -1898,6 +2081,29 @@ namespace {
                                 block.tx_eth_count,
                                 block.tx_hashes.size());
                         return goto_preparing_for_next_round();
+                    }
+                    // From HF23: the pool's reading at the block's l2_height and what the block's
+                    // rates go by, from which its l2_rates, its pool rate votes and its vote bits
+                    // must be exactly what this node would make.
+                    std::optional<std::vector<eth::currency_rate>> reading;
+                    std::optional<cryptonote::rate_context> rates;
+                    std::vector<eth::currency_rate> token_readings;
+                    if (block.major_version >= cryptonote::feature::CURRENCY_RATES) {
+                        reading = core.l2_tracker().get_reward_rates(block.l2_height);
+                        if (!reading) {
+                            log::warning(
+                                    logcat,
+                                    "{}Rejecting block: no reward rates reading for its L2 height "
+                                    "{}",
+                                    *this,
+                                    block.l2_height);
+                            return goto_preparing_for_next_round();
+                        }
+                        rates = core.blockchain.next_block_rate_context();
+                        if (!l2_rates_acceptable(block, *reading, *rates))
+                            return goto_preparing_for_next_round();
+                        token_readings = rates->token_readings(*reading);
+                        add_rate_proposals_to_pool(block, token_readings);
                     }
                     auto mempool_txs = core.blockchain.tx_pool.load_transactions(block.tx_hashes);
                     for (size_t i = 0; i < block.tx_eth_count; i++) {
@@ -1932,8 +2138,15 @@ namespace {
                             return goto_preparing_for_next_round();
                         }
                         if (!std::visit(
-                                    [&l2 = core.blockchain.l2_tracker()](const auto& e) {
-                                        return l2.get_vote_for(e);
+                                    [&]<typename Event>(const Event& e) {
+                                        if constexpr (std::is_same_v<
+                                                              Event,
+                                                              eth::event::PoolRateVote>)
+                                            return reading &&
+                                                   rate_proposal_acceptable(
+                                                           e, block.l2_height, token_readings);
+                                        else
+                                            return core.blockchain.l2_tracker().get_vote_for(e);
                                     },
                                     event)) {
                             log::warning(
@@ -1966,6 +2179,19 @@ namespace {
                                 fmt::join(block.l2_votes, ","),
                                 fmt::join(my_l2_votes, ","));
                         return goto_preparing_for_next_round();
+                    }
+                    if (rates) {
+                        auto my_rate_votes = rates->vote_bits(*reading);
+                        if (block.l2_rate_votes != my_rate_votes) {
+                            log::warning(
+                                    logcat,
+                                    "{}Rejecting block: pool rate vote mismatch: [{}] (block) != "
+                                    "[{}] (this node)",
+                                    *this,
+                                    fmt::join(block.l2_rate_votes, ","),
+                                    fmt::join(my_rate_votes, ","));
+                            return goto_preparing_for_next_round();
+                        }
                     }
                 }
 

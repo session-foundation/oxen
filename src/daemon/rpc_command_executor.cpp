@@ -45,19 +45,22 @@
 #include <iterator>
 #include <limits>
 #include <numeric>
-#include <stack>
 #include <string>
 #include <type_traits>
 
+#include "bls/bls381.h"
 #include "checkpoints/checkpoints.h"
 #include "common/guts.h"
 #include "common/median.h"
 #include "common/password.h"
 #include "common/scoped_message_writer.h"
 #include "common/string_util.h"
+#include "common/uint128_json.h"
 #include "cryptonote_basic/hardfork.h"
 #include "cryptonote_config.h"
 #include "cryptonote_core/service_node_rules.h"
+#include "daemon/claim_rewards_format.h"
+#include "daemon/sn_entry_format.h"
 #include "net/address.h"
 #include "networks.h"
 #include "oxen_economy.h"
@@ -574,8 +577,8 @@ bool rpc_command_executor::show_status() {
                 it != maybe_sns->end() && it->is_array() && it->size() > 0) {
                 auto& state = it->front();
                 my_sn_registered = true;
-                my_sn_staked = state["total_contributed"].get<uint64_t>() >=
-                               state["staking_requirement"].get<uint64_t>();
+                my_sn_staked = state["total_contributed"].get<oxen::uint128>() >=
+                               state["staking_requirement"].get<oxen::uint128>();
                 my_sn_active = state["active"].get<bool>();
                 my_decomm_remaining = state["earned_downtime_blocks"].get<uint64_t>();
                 my_sn_last_uptime = state["last_uptime_proof"].get<uint64_t>();
@@ -1462,8 +1465,8 @@ bool rpc_command_executor::print_coinbase_tx_sum(uint64_t height, uint64_t count
             cryptonote::print_money(
                     coinbase["emission_amount"].get<int64_t>() +
                     coinbase["fee_amount"].get<int64_t>()),
-            cryptonote::print_money(coinbase["emission_amount"]),
-            cryptonote::print_money(coinbase["fee_amount"]));
+            cryptonote::print_money(coinbase["emission_amount"].get<uint64_t>()),
+            cryptonote::print_money(coinbase["fee_amount"].get<uint64_t>()));
     return true;
 }
 
@@ -1608,9 +1611,9 @@ bool rpc_command_executor::print_blockchain_dynamic_stats(uint64_t nblocks) {
             info["difficulty"].get<uint64_t>(),
             info["cumulative_difficulty"].get<uint64_t>(),
             info["target"].get<int>(),
-            cryptonote::print_money(feres["fee_per_byte"]),
+            cryptonote::print_money(feres["fee_per_byte"].get<uint64_t>()),
             hfinfo["enabled"].get<bool>() ? "byte" : "kB",
-            cryptonote::print_money(feres["fee_per_output"]));
+            cryptonote::print_money(feres["fee_per_output"].get<uint64_t>()));
 
     if (nblocks > 0) {
         if (nblocks > height)
@@ -1806,11 +1809,13 @@ static void append_printable_service_node_list_entry(
 
         if (detailed_view) {
             stream << indent2 << "Total Contributed/Staking Requirement: "
-                   << cryptonote::print_money(entry["total_contributed"].get<uint64_t>()) << "/"
-                   << cryptonote::print_money(entry["staking_requirement"].get<uint64_t>()) << "\n";
+                   << cryptonote::print_money(entry["total_contributed"].get<oxen::uint128>())
+                   << "/"
+                   << cryptonote::print_money(entry["staking_requirement"].get<oxen::uint128>())
+                   << "\n";
             if (auto it = entry.find("total_reserved"); it != entry.end())
                 stream << indent2
-                       << "Total Reserved: " << cryptonote::print_money(it->get<uint64_t>())
+                       << "Total Reserved: " << cryptonote::print_money(it->get<oxen::uint128>())
                        << "\n";
         }
     }
@@ -1867,30 +1872,15 @@ static void append_printable_service_node_list_entry(
         // NOTE: Node Identification
         //
         stream << "\n";
-        stream << indent2 << "IP Address & Ports: ";
-        if (entry.value("public_ip", "0.0.0.0"s) == "0.0.0.0")
-            stream << "(Awaiting confirmation from network)";
-        else
-            stream << entry["public_ip"].get<std::string_view>() << " ";
-        if (conf.HAVE_STORAGE_SERVER)
-            stream << ": {} (storage https), :{} (storage omq), "_format(
-                    entry["storage_port"].get<uint16_t>(),
-                    entry["storage_lmq_port"].get<uint16_t>());
-
-        // NOTE: Quorumnet port is omitted if we haven't received a uptime proof yet
-        if (auto quorumnet_port_it = entry.find("quorumnet_port");
-            quorumnet_port_it != entry.end()) {
-            uint16_t quorumnet_port = *quorumnet_port_it;
-            stream << ":{} (oxen quorums)"_format(quorumnet_port);
-        } else {
-            stream << ": (oxen quorums port not received yet)";
-        }
+        stream << indent2 << "IP Address & Ports: "
+               << format_sn_address_and_ports(entry, conf.HAVE_STORAGE_SERVER);
 
         stream << "\n";
         if (detailed_view) {
             auto ed_pk = entry.value("pubkey_ed25519", ""sv);
             fmt::print(stream, "{}Auxiliary Public Keys/Addresses:\n", indent2);
             fmt::print(stream, "{}BLS: {}\n", indent3, entry.value("pubkey_bls", ""sv));
+            fmt::print(stream, "{}BLS381: {}\n", indent3, entry.value("pubkey_bls381", ""sv));
             if (conf.HAVE_LOKINET || conf.HAVE_SESSION_ROUTER)
                 fmt::print(
                         stream,
@@ -1910,10 +1900,7 @@ static void append_printable_service_node_list_entry(
         auto print_aux_service_info = [&](const std::string& prefix, std::string_view name) {
             fmt::print(stream, "{}{} Version{}: ", indent2, name, is_self ? "" : " / Reachable");
 
-            auto jv = entry[prefix + "_version"];
-            std::array<int, 3> ver;
-            if (jv.is_array())
-                ver = jv.get<std::array<int, 3>>();
+            const auto ver = sn_service_version(entry, prefix);
             if (ver == std::array<int, 3>{0, 0, 0})
                 fmt::print(stream, "({} ping not yet received)", name);
             else
@@ -2003,14 +1990,20 @@ static void append_printable_service_node_list_entry(
             auto addr = contributor["address"].get<std::string_view>();
             // FIXME: case-format an ETH address instead of going all lower-case?
             stream << indent3 << (addr.size() == 40 ? "0x" : "") << addr;
-            auto amount = contributor["amount"].get<uint64_t>();
+            auto amount = contributor["amount"].get<oxen::uint128>();
             auto reserved = contributor.value("reserved", amount);
             stream << " (" << cryptonote::print_money(amount, cryptonote::strip_zeros::yes);
             if (reserved != amount)
                 stream << " / " << cryptonote::print_money(reserved, cryptonote::strip_zeros::yes);
             if (!is_funded || n_contributors > 1) {
-                auto required = entry["staking_requirement"].get<uint64_t>();
-                stream << " = " << std::round(reserved / (double)required * 10000.) / 100. << "%";
+                auto required = entry["staking_requirement"].get<oxen::uint128>();
+                auto as_double = [](const oxen::uint128& x) {
+                    return std::ldexp(static_cast<double>(x.hi()), 64) +
+                           static_cast<double>(x.lo());
+                };
+                stream << " = "
+                       << std::round(as_double(reserved) / as_double(required) * 10000.) / 100.
+                       << "%";
             }
             stream << ")\n";
         }
@@ -2021,7 +2014,7 @@ static void append_printable_service_node_list_entry(
     //
     if (entry["active"].get<bool>()) {
         auto downtime = entry["earned_downtime_blocks"].get<uint64_t>();
-        uint64_t min_blocks = conf.BLOCKS_IN(service_nodes::DECOMMISSION_MINIMUM);
+        uint64_t min_blocks = service_nodes::DECOMMISSION_MINIMUM;
         fmt::print(
                 stream,
                 "{0}Current Status: ACTIVE\n{0}Downtime Credits: {1} blocks"
@@ -2095,8 +2088,8 @@ bool rpc_command_executor::print_sn(const std::vector<std::string>& args, bool s
             return false;
 
         for (auto& entry : (*maybe_sns)["service_node_states"]) {
-            if (entry["total_contributed"].get<uint64_t>() ==
-                entry["staking_requirement"].get<uint64_t>())
+            if (entry["total_contributed"].get<oxen::uint128>() ==
+                entry["staking_requirement"].get<oxen::uint128>())
                 registered.push_back(std::move(entry));
             else
                 awaiting.push_back(std::move(entry));
@@ -2110,8 +2103,8 @@ bool rpc_command_executor::print_sn(const std::vector<std::string>& args, bool s
         auto& sn = (*maybe_sn)["service_node_state"];
         my_sn_pk = sn["service_node_pubkey"];
         if (sn.find("registration_height") != sn.end()) {
-            if (sn["total_contributed"].get<uint64_t>() ==
-                sn["staking_requirement"].get<uint64_t>())
+            if (sn["total_contributed"].get<oxen::uint128>() ==
+                sn["staking_requirement"].get<oxen::uint128>())
                 registered.push_back(std::move(sn));
             else
                 awaiting.push_back(std::move(sn));
@@ -2135,14 +2128,13 @@ bool rpc_command_executor::print_sn(const std::vector<std::string>& args, bool s
     std::sort(awaiting.begin(), awaiting.end(), [](const json& a, const json& b) {
         auto a_res = a.find("total_reserved");
         auto b_res = b.find("total_reserved");
-        uint64_t total_a = (a_res == a.end() ? a["total_contributed"] : *a_res).get<uint64_t>();
-        uint64_t total_b = (b_res == b.end() ? b["total_contributed"] : *b_res).get<uint64_t>();
-        uint64_t a_remaining = a["staking_requirement"].get<uint64_t>() - total_a;
-        uint64_t b_remaining = b["staking_requirement"].get<uint64_t>() - total_b;
+        auto total_a = (a_res == a.end() ? a["total_contributed"] : *a_res).get<oxen::uint128>();
+        auto total_b = (b_res == b.end() ? b["total_contributed"] : *b_res).get<oxen::uint128>();
+        auto a_remaining = a["staking_requirement"].get<oxen::uint128>() - total_a;
+        auto b_remaining = b["staking_requirement"].get<oxen::uint128>() - total_b;
 
         if (b_remaining == a_remaining)
-            return b["portions_for_operator"].get<uint64_t>() <
-                   a["portions_for_operator"].get<uint64_t>();
+            return b["operator_fee"].get<uint32_t>() < a["operator_fee"].get<uint32_t>();
 
         return b_remaining < a_remaining;
     });
@@ -2202,38 +2194,29 @@ bool rpc_command_executor::flush_cache(bool bad_txs, bool bad_blocks) {
 bool rpc_command_executor::claim_rewards(std::string_view address) {
     if (address.starts_with("0x"))
         address.remove_prefix(2);
-    auto maybe_withdrawal_response = try_running(
-            [this, address] { return invoke<BLS_REWARDS_REQUEST>(json{{"address", address}}); },
-            "Failed to get withdrawal rewards");
-    if (!maybe_withdrawal_response)
+    auto maybe_info =
+            try_running([this] { return invoke<GET_INFO>(); }, "Failed to retrieve node info");
+    if (!maybe_info)
         return false;
-    auto& withdrawal_response = *maybe_withdrawal_response;
+    const bool bls381 = maybe_info->at("bls381_active").get<bool>();
 
-    tools::msg_writer(
-            "Address: {}\nAmount: {}\nHeight: {}\nSignature: {}\n",
-            withdrawal_response["address"].get<std::string_view>(),
-            withdrawal_response["amount"].get<uint64_t>(),
-            withdrawal_response["height"].get<uint64_t>(),
-            withdrawal_response["signature"].get<std::string_view>());
+    auto claim = try_running(
+            [this, address, bls381] {
+                json params{{"address", address}};
+                return bls381 ? format_bls381_rewards_claim(
+                                        invoke<BLS381_REWARDS_REQUEST>(std::move(params)))
+                              : format_bn254_rewards_claim(
+                                        invoke<BLS_REWARDS_REQUEST>(std::move(params)));
+            },
+            "Failed to get withdrawal rewards");
+    if (!claim)
+        return false;
+    tools::msg_writer("{}", *claim);
     return true;
 }
 
 bool rpc_command_executor::print_sn_status(std::vector<std::string> args) {
     return print_sn(std::move(args), true);
-}
-
-bool rpc_command_executor::print_sr(uint64_t height) {
-    auto maybe_staking_requirement = try_running(
-            [this, height] { return invoke<GET_STAKING_REQUIREMENT>(json{{"height", height}}); },
-            "Failed to retrieve staking requirements");
-    if (!maybe_staking_requirement)
-        return false;
-    auto& staking_requirement = *maybe_staking_requirement;
-
-    tools::success_msg_writer(
-            "Staking Requirement: {}",
-            cryptonote::print_money(staking_requirement["staking_requirement"]));
-    return true;
 }
 
 bool rpc_command_executor::pop_blocks(uint64_t num_blocks) {
@@ -2285,24 +2268,6 @@ bool rpc_command_executor::print_sn_key() {
 
 namespace {
 
-    // Returns an error message on invalid, nullopt if good
-    std::optional<std::string_view> is_invalid_staking_address(
-            std::string_view addr, const cryptonote::network_type nettype) {
-        cryptonote::address_parse_info info;
-        bool valid = get_account_address_from_str(info, nettype, addr);
-        if (!valid)
-            return "Invalid OXEN address"sv;
-        if (info.is_subaddress)
-            return "Staking from subaddresses is not supported"sv;
-        if (info.has_payment_id)
-            return "Staking with a payment id/integrated address is not supported"sv;
-        return std::nullopt;
-    }
-
-    std::string highlight_money(uint64_t amount) {
-        return "\x1b[36;1m{}\x1b[0m"_format(cryptonote::format_money(amount));
-    };
-
     bool check_if_node_is_reasonably_synced(rpc_command_executor* rpc, const nlohmann::json& info) {
         uint64_t block_height =
                 std::max(info["height"].get<uint64_t>(), info["target_height"].get<uint64_t>());
@@ -2353,420 +2318,6 @@ namespace {
 
 }  // namespace
 
-bool rpc_command_executor::prepare_registration(bool force_registration) {
-    auto maybe_info =
-            try_running([this] { return invoke<GET_INFO>(); }, "Failed to retrieve node info");
-    if (!maybe_info)
-        return false;
-    auto& info = *maybe_info;
-
-    // Check if the daemon was started in Service Node or not
-    if (!info.value("service_node", false)) {
-        tools::fail_msg_writer(
-                "Unable to prepare registration: this daemon is not running in --service-node "
-                "mode");
-        return false;
-    }
-
-    auto maybe_hf = try_running(
-            [this] { return invoke<HARD_FORK_INFO>(); }, "Failed to retrieve hard fork info");
-    if (!maybe_hf)
-        return false;
-    auto& hfinfo = *maybe_hf;
-    auto hf_version = hfinfo["version"].get<cryptonote::hf>();
-    if (hf_version < hf::hf19_reward_batching) {
-        tools::fail_msg_writer("Error: this command only supports HF19");
-        return false;
-    } else if (hf_version == cryptonote::feature::ETH_TRANSITION) {
-        tools::fail_msg_writer(
-                "Error: New SN registrations are disabled during OXEN->SESH transition");
-        return false;
-    } else if (hf_version >= cryptonote::feature::ETH_BLS) {
-        tools::fail_msg_writer(
-                "Error: New SN registrations must be initiated via the Session token; did you "
-                "mean to use the 'register' command instead?");
-        return false;
-    }
-
-    auto maybe_keys = try_running(
-            [this] { return invoke<GET_SERVICE_KEYS>(); }, "Failed to retrieve service node keys");
-    if (!maybe_keys)
-        return false;
-    auto& snode_keys = *maybe_keys;
-
-    auto nettype = cryptonote::network_type_from_string(info["nettype"].get<std::string_view>());
-    auto& netconf = get_config(nettype);
-
-    auto now = std::chrono::system_clock::now();
-    if (netconf.HAVE_LOKINET)  // Devnet/stagenet don't run storage-server / lokinet
-    {
-        auto last_lokinet_ping_timet = info.value<std::time_t>("last_lokinet_ping", 0);
-        if (auto last_lokinet_ping =
-                    std::chrono::system_clock::from_time_t(last_lokinet_ping_timet);
-            last_lokinet_ping < now - 1min && !force_registration) {
-            tools::fail_msg_writer(
-                    "Unable to prepare registration: this daemon has not received a ping from "
-                    "lokinet {}",
-                    last_lokinet_ping_timet == 0
-                            ? "yet"
-                            : "since " + get_human_time_ago(now - last_lokinet_ping));
-            return false;
-        }
-    }
-    if (netconf.HAVE_STORAGE_SERVER) {
-        auto last_ss_ping_timet = info.value<std::time_t>("last_storage_server_ping", 0);
-        if (auto last_storage_server_ping =
-                    std::chrono::system_clock::from_time_t(last_ss_ping_timet);
-            last_storage_server_ping < now - 1min && !force_registration) {
-            tools::fail_msg_writer(
-                    "Unable to prepare registration: this daemon has not received a ping from the "
-                    "storage server {}",
-                    last_ss_ping_timet == 0
-                            ? "yet"
-                            : "since " + get_human_time_ago(now - last_storage_server_ping));
-            return false;
-        }
-    }
-    // NOTE: not bothering with a netconf.HAVE_SESSION_ROUTER check here because this is dead code
-    // for pre-eth registrations that is only still used by the local devnet.
-
-    if (!check_if_node_is_reasonably_synced(this, info))
-        return false;
-
-    const uint64_t staking_requirement =
-            service_nodes::get_default_staking_requirement(nettype, hf_version);
-
-    fmt::print(
-            "\n\n\x1b[33;1m"
-            "Oxen Service Node Registration\n"
-            "------------------------------\n"
-            "Service Node Pubkey: \x1b[32;1m{}\x1b[33;1m\n"
-            "Staking requirement: {} from up to {} contributors\n\n",
-            snode_keys.value<std::string>("service_node_pubkey", ""),
-            highlight_money(staking_requirement),
-            oxen::MAX_CONTRIBUTORS_HF19);
-
-    enum struct register_step {
-        ask_address,
-        ask_amount,
-        get_operator_fee,
-        summary_info,
-        final_summary,
-        cancelled_by_user,
-    };
-
-    struct prepare_registration_state {
-        register_step prev_step = register_step::ask_address;
-        uint16_t operator_fee = cryptonote::STAKING_FEE_BASIS;
-        uint64_t total_reserved_contributions = 0;
-        std::vector<std::pair<std::string, uint64_t>> contributions;
-    };
-
-    prepare_registration_state state{};
-    std::stack<prepare_registration_state> state_stack;
-    state_stack.push(state);
-
-    bool finished = false;
-    bool go_back = false;
-    auto step = register_step::ask_address;
-
-    auto next_step = [&](register_step next) {
-        state.prev_step = step;
-        step = next;
-        state_stack.push(state);
-        std::cout << std::endl;
-    };
-    auto check_cancel_back = [&](input_line_result result) -> bool {
-        switch (result) {
-            case input_line_result::cancel: step = register_step::cancelled_by_user; return true;
-            case input_line_result::back: go_back = true; return true;
-            default: return false;
-        }
-    };
-
-    while (!finished) {
-        if (go_back) {
-            step = state.prev_step;
-            state_stack.pop();
-            state = state_stack.top();
-            go_back = false;
-            std::cout << std::endl;
-        }
-
-        switch (step) {
-            case register_step::ask_address: {
-                bool is_operator = state.contributions.empty();
-                std::string prompt;
-                if (is_operator)
-                    prompt = "\n\nEnter the OXEN address of the the Service Node operator\n";
-                else
-                    prompt = fmt::format(
-                            "\n\nThis service node requires an additional stake of {}.\n\n"
-                            "To add a reserved contribution spot enter the contributor's OXEN "
-                            "address now.\n"
-                            "Leave this blank to leave the remaining stake open to public "
-                            "contributors.\n",
-                            highlight_money(
-                                    staking_requirement - state.total_reserved_contributions));
-                auto [result, address_str] = input_line_value(prompt, /*back=*/!is_operator);
-
-                if (check_cancel_back(result))
-                    break;
-
-                if (!is_operator && address_str.empty())
-                    next_step(register_step::get_operator_fee);
-                else if (auto bad = is_invalid_staking_address(address_str, nettype))
-                    tools::fail_msg_writer("{}\n", *bad);
-                else if (std::any_of(
-                                 state.contributions.begin(),
-                                 state.contributions.end(),
-                                 [a = address_str](auto& b) { return b.first == a; }))
-                    tools::fail_msg_writer(
-                            "Invalid OXEN address: you cannot provide the same address twice\n");
-                else {
-                    state.contributions.emplace_back(std::move(address_str), 0);
-                    next_step(register_step::ask_amount);
-                }
-                break;
-            }
-
-            case register_step::ask_amount: {
-                bool is_operator = state.total_reserved_contributions == 0;
-                uint64_t amount_left = staking_requirement - state.total_reserved_contributions;
-                uint64_t min_contribution = is_operator ? oxen::MINIMUM_OPERATOR_CONTRIBUTION(
-                                                                  staking_requirement)
-                                                        : service_nodes::get_min_node_contribution(
-                                                                  hf_version,
-                                                                  staking_requirement,
-                                                                  state.total_reserved_contributions,
-                                                                  state.contributions.size() - 1 /* -1 because we already added this address to the list */);
-
-                auto [result, contribution_str] = input_line_value(
-                        fmt::format(
-                                "\n\nThe {} must stake between {} and {}.\n\n"
-                                "How much OXEN does {} want to stake?",
-                                is_operator ? "operator" : "next contributor",
-                                highlight_money(min_contribution),
-                                highlight_money(amount_left),
-                                is_operator
-                                        ? "the operator"
-                                        : "contributor {}"_format(state.contributions.size() - 1)),
-                        true,
-                        "/\x1b[36;1mmax\x1b[0m/\x1b[36;1mmin\x1b[0m",
-                        "max");
-
-                if (check_cancel_back(result))
-                    break;
-
-                uint64_t contribution;
-                if (contribution_str == "max") {
-                    fmt::print("Using maximum contribution ({})\n", highlight_money(amount_left));
-                    contribution = amount_left;
-                } else if (contribution_str == "min") {
-                    fmt::print(
-                            "Using minimum contribution ({})\n", highlight_money(min_contribution));
-                    contribution = min_contribution;
-                } else if (auto c = cryptonote::parse_amount(contribution_str))
-                    contribution = *c;
-                else {
-                    tools::fail_msg_writer("Invalid amount.\n");
-                    break;
-                }
-
-                if (contribution > amount_left) {
-                    tools::fail_msg_writer(
-                            "Invalid amount: The contribution exceeds the remaining staking "
-                            "requirement ({}).\n",
-                            highlight_money(amount_left));
-                    break;
-                } else if (contribution < min_contribution) {
-                    tools::fail_msg_writer(
-                            "Invalid amount: The contribution does not meet the minimum staking "
-                            "requirement ({}).\n",
-                            highlight_money(min_contribution));
-                    break;
-                }
-
-                state.contributions.back().second = contribution;
-                state.total_reserved_contributions += contribution;
-
-                next_step(
-                        state.total_reserved_contributions < staking_requirement
-                                ? register_step::ask_address
-                                : register_step::get_operator_fee);
-                break;
-            }
-
-            case register_step::get_operator_fee: {
-                if (state.contributions.size() == 1 &&
-                    state.total_reserved_contributions == staking_requirement) {
-                    // Solo node, don't need to ask the fee
-                    state.operator_fee = cryptonote::STAKING_FEE_BASIS;
-                    step = register_step::summary_info;  // Not next_step() because we have no state
-                                                         // to unwind
-                } else {
-                    auto [result, operator_fee_str] = input_line_value(R"(
-
-
-This service node has multiple contributors and thus requires an operator fee
-percentage.  This percentage is removed from the block reward and assigned to
-the operator, then the remaining reward is split among contributors (including
-the operator) proportionally to their contribution.
-
-Enter the operator fee as a percentage [0.00-100.00])");
-
-                    if (check_cancel_back(result))
-                        break;
-
-                    try {
-                        state.operator_fee =
-                                service_nodes::percent_to_basis_points(operator_fee_str);
-                        next_step(register_step::summary_info);
-                    } catch (const std::exception& e) {
-                        tools::fail_msg_writer().append(
-                                "Invalid value: {}. Fee must be between 0 and 100%",
-                                operator_fee_str);
-                    }
-                }
-                break;
-            }
-
-            case register_step::summary_info: {
-                uint64_t open_spots = oxen::MAX_CONTRIBUTORS_HF19 - state.contributions.size();
-                const uint64_t amount_left =
-                        staking_requirement - state.total_reserved_contributions;
-                fmt::print(
-                        "Total reserved contributions: {}\n",
-                        highlight_money(state.total_reserved_contributions));
-                if (amount_left == 0) {
-                    // Not calling next_step here because we have no state change to push
-                    step = register_step::final_summary;
-                    std::cout << std::endl;
-                    break;
-                }
-
-                fmt::print(
-                        R"(
-The total reserved amount ({}) is less than the required full stake ({}).
-The remaining stake ({}) will be open to contribution from {}.
-The Service Node will not activate until the entire stake has been contributed.
-
-)",
-                        highlight_money(state.total_reserved_contributions),
-                        highlight_money(staking_requirement),
-                        highlight_money(amount_left),
-                        open_spots > 1 ? "1-{} public contributors"_format(open_spots)
-                                       : "1 public contributor");
-
-                auto result = input_line_ask("Is this acceptable?");
-                if (result == input_line_result::no)
-                    result = input_line_result::cancel;
-                if (check_cancel_back(result))
-                    break;
-
-                next_step(register_step::final_summary);
-                break;
-            }
-
-            case register_step::final_summary: {
-                const uint64_t amount_left =
-                        staking_requirement - state.total_reserved_contributions;
-
-                std::cout << "\nRegistration Summary:\n\n";
-
-                std::cout << "Service Node Pubkey: \x1b[32;1m" << snode_keys["service_node_pubkey"]
-                          << "\x1b[0m\n"
-                          << std::endl;
-
-                if (amount_left > 0 || state.contributions.size() > 1)
-                    fmt::print(
-                            "Operator fee (as % of Service Node rewards): \x1b[33;1m{}%\x1b[0m\n\n",
-                            state.operator_fee * 100.0 / (double)cryptonote::STAKING_FEE_BASIS);
-
-                constexpr auto row = "{:^14}  {:^13}  {:>17}  {:>8}\n"sv;
-                fmt::print(row, "Contributor", "Address", "Contribution", "Contr. %");
-                fmt::print(row, "_____________", "_____________", "_________________", "________");
-                fmt::print("\n");
-
-                for (size_t i = 0; i < state.contributions.size(); ++i) {
-                    const auto& [addr, amount] = state.contributions[i];
-                    fmt::print(
-                            row,
-                            (i == 0) ? "Operator" : "Contributor " + std::to_string(i),
-                            addr.substr(0, 9) + ".." + addr.substr(addr.size() - 2),
-                            cryptonote::print_money(amount),
-                            "{:.2f}%"_format(amount * 100.0 / staking_requirement));
-                }
-
-                if (amount_left > 0) {
-                    size_t open_spots = oxen::MAX_CONTRIBUTORS_HF19 - state.contributions.size();
-                    for (size_t i = 0; i < open_spots; i++)
-                        fmt::print(
-                                row,
-                                "(open)",
-                                "(any)",
-                                i == 0 && open_spots == 1 ? cryptonote::print_money(amount_left)
-                                : i == 0                  ? ">=" + cryptonote::print_money(
-                                                          (amount_left + open_spots - 1) /
-                                                          open_spots)
-                                         : "",
-                                i == 0 && open_spots == 1
-                                        ? "{:.2f}%"_format(
-                                                  amount_left * 100.0 / staking_requirement)
-                                : i == 0 ? ">={:.2f}%"_format(
-                                                   amount_left * 100.0 / staking_requirement /
-                                                   open_spots)
-                                         : "");
-                }
-
-                auto result = input_line_ask("\nIs the staking information above correct?");
-                if (result == input_line_result::no)
-                    result = input_line_result::cancel;
-                if (check_cancel_back(result))
-                    break;
-
-                finished = true;
-                break;
-            }
-
-            case register_step::cancelled_by_user: {
-                tools::fail_msg_writer("Registration preparation cancelled.\n");
-                return true;
-            }
-        }
-    }
-
-    // <operator_fee> <address> <amount> [<address> <amount> [...]]]
-    std::vector<std::string> args;
-    args.reserve(1 + 2 * state.contributions.size());
-    args.push_back(std::to_string(state.operator_fee));
-    for (const auto& [addr, portion] : state.contributions) {
-        args.push_back(addr);
-        args.push_back(std::to_string(portion));
-    }
-
-    {
-        auto maybe_registration = try_running(
-                [this, staking_requirement, &args] {
-                    return invoke<GET_SERVICE_NODE_REGISTRATION_CMD_RAW>(
-                            json{{"staking_requirement", staking_requirement},
-                                 {"args", args},
-                                 {"make_friendly", true}});
-                },
-                "Failed to validate registration arguments; check the addresses and registration "
-                "parameters and that the Daemon is running with the '--service-node' flag");
-        if (!maybe_registration)
-            return false;
-        auto& registration = *maybe_registration;
-
-        tools::success_msg_writer(
-                "\n\n{}\n\n", registration["registration_cmd"].get<std::string_view>());
-        return true;
-    }
-
-    return false;
-}
-
 bool rpc_command_executor::prepare_eth_registration(
         const eth::address& op_addr, std::string_view url) {
 
@@ -2792,8 +2343,12 @@ bool rpc_command_executor::prepare_eth_registration(
     auto ed_sig = reg_info["service_node_signature"].get<std::string>();
     auto bls_pubkey = reg_info["bls_pubkey"].get<std::string>();
     auto bls_sig = reg_info["bls_signature"].get<std::string>();
+    auto bls381_pubkey = reg_info["bls381_pubkey"].get<std::string>();
+    auto bls381_sig = reg_info["bls381_signature"].get<std::string>();
+    auto ed_sig_v2 = reg_info["service_node_signature_v2"].get<std::string>();
 
     if (url == "print") {
+        constexpr size_t ELEMENT_HEX = 2 * eth::bls381::FIELD_ELEMENT_SIZE;
         tools::msg_writer(
                 "{}\n",
                 fmt::styled("L2 Contract Registration Information:", fmt::emphasis::underline));
@@ -2802,21 +2357,44 @@ bool rpc_command_executor::prepare_eth_registration(
                 "{} {} {}\n"
                 "{} {} {}\n"
                 "{} {} {} {} {}\n"
+                "{} {} {}\n"
+                "{} {} {}\n"
+                "{} {} {} {} {}\n"
                 "{} {}\n",
-                fmt::styled("   ed25519_pubkey:", fmt::emphasis::bold),
+                fmt::styled("      ed25519_pubkey:", fmt::emphasis::bold),
                 fmt::styled(snode_pubkey, fmt::fg(fmt::terminal_color::bright_green)),
-                fmt::styled("       bls_pubkey:", fmt::emphasis::bold),
+                fmt::styled("          bls_pubkey:", fmt::emphasis::bold),
                 fmt::styled(bls_pubkey.substr(0, 64), fmt::fg(fmt::terminal_color::bright_blue)),
                 fmt::styled(bls_pubkey.substr(64), fmt::fg(fmt::terminal_color::blue)),
-                fmt::styled("ed25519_signature:", fmt::emphasis::bold),
+                fmt::styled("   ed25519_signature:", fmt::emphasis::bold),
                 fmt::styled(ed_sig.substr(0, 64), fmt::fg(fmt::terminal_color::bright_cyan)),
                 fmt::styled(ed_sig.substr(64), fmt::fg(fmt::terminal_color::cyan)),
-                fmt::styled("    bls_signature:", fmt::emphasis::bold),
+                fmt::styled("       bls_signature:", fmt::emphasis::bold),
                 fmt::styled(bls_sig.substr(0, 64), fmt::fg(fmt::terminal_color::bright_magenta)),
                 fmt::styled(bls_sig.substr(64, 64), fmt::fg(fmt::terminal_color::magenta)),
                 fmt::styled(bls_sig.substr(128, 64), fmt::fg(fmt::terminal_color::bright_magenta)),
                 fmt::styled(bls_sig.substr(192), fmt::fg(fmt::terminal_color::magenta)),
-                fmt::styled(" operator_address:", fmt::emphasis::bold),
+                fmt::styled("       bls381_pubkey:", fmt::emphasis::bold),
+                fmt::styled(
+                        bls381_pubkey.substr(0, ELEMENT_HEX),
+                        fmt::fg(fmt::terminal_color::bright_blue)),
+                fmt::styled(bls381_pubkey.substr(ELEMENT_HEX), fmt::fg(fmt::terminal_color::blue)),
+                fmt::styled("ed25519_signature_v2:", fmt::emphasis::bold),
+                fmt::styled(ed_sig_v2.substr(0, 64), fmt::fg(fmt::terminal_color::bright_cyan)),
+                fmt::styled(ed_sig_v2.substr(64), fmt::fg(fmt::terminal_color::cyan)),
+                fmt::styled("    bls381_signature:", fmt::emphasis::bold),
+                fmt::styled(
+                        bls381_sig.substr(0, ELEMENT_HEX),
+                        fmt::fg(fmt::terminal_color::bright_magenta)),
+                fmt::styled(
+                        bls381_sig.substr(ELEMENT_HEX, ELEMENT_HEX),
+                        fmt::fg(fmt::terminal_color::magenta)),
+                fmt::styled(
+                        bls381_sig.substr(2 * ELEMENT_HEX, ELEMENT_HEX),
+                        fmt::fg(fmt::terminal_color::bright_magenta)),
+                fmt::styled(
+                        bls381_sig.substr(3 * ELEMENT_HEX), fmt::fg(fmt::terminal_color::magenta)),
+                fmt::styled("    operator_address:", fmt::emphasis::bold),
                 fmt::styled("{}"_format(op_addr), fmt::fg(fmt::terminal_color::bright_yellow)));
     } else if (url == "plaintext") {
         tools::msg_writer(
@@ -2825,11 +2403,17 @@ bool rpc_command_executor::prepare_eth_registration(
                 "bls_pubkey: {}\n"
                 "ed25519_signature: {}\n"
                 "bls_signature: {}\n"
+                "bls381_pubkey: {}\n"
+                "ed25519_signature_v2: {}\n"
+                "bls381_signature: {}\n"
                 "operator_address: {}\n",
                 snode_pubkey,
                 bls_pubkey,
                 ed_sig,
                 bls_sig,
+                bls381_pubkey,
+                ed_sig_v2,
+                bls381_sig,
                 op_addr);
     } else if (url == "contract") {
         tools::msg_writer(
@@ -2880,7 +2464,10 @@ bool rpc_command_executor::prepare_eth_registration(
                 {"sig_ed25519"s, ed_sig},
                 {"pubkey_bls"s, bls_pubkey},
                 {"sig_bls"s, bls_sig},
-                {"operator"s, "{}"_format(op_addr)}};
+                {"operator"s, "{}"_format(op_addr)},
+                {"pubkey_bls381"s, bls381_pubkey},
+                {"sig_bls381"s, bls381_sig},
+                {"sig_ed25519_v2"s, ed_sig_v2}};
 
         auto response = cpr::Post(cprurl, msg);
 

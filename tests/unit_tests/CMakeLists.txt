@@ -28,23 +28,33 @@
 
 add_executable(unit_tests
   accrued_history.cpp
+  accrued_rewards_compat.cpp
   account.cpp
   account_kv.cpp
   apply_permutation.cpp
   archive_rewards_checksums.cpp
   base58.cpp
   blockchain_db.cpp
+  blockchain_supplement.cpp
   block_queue.cpp
   block_reward.cpp
   bls.cpp
+  bls381.cpp
+  bls381_registration.cpp
+  bls381_signing.cpp
+  bls_aggregation.cpp
   bulletproofs.cpp
   chacha.cpp
+  claim_rewards_format.cpp
   checkpoints.cpp
   command_line.cpp
   crypto.cpp
+  currency_rates.cpp
+  div_exp2.cpp
   device.cpp
   epee_utils.cpp
   expect.cpp
+  fold_emission.cpp
   guts.cpp
   hashchain.cpp
   hmac_keccak.cpp
@@ -55,15 +65,22 @@ add_executable(unit_tests
   levin_connection.cpp
   levin_frame.cpp
   levin_kv.cpp
+  l2_reward_rates.cpp
   levin_kv_compat.cpp
+  l2_events.cpp
   logging.cpp
+  lwma_difficulty.cpp
+  operator_fee.cpp
+  oxenmq_sn_keys.cpp
   oxen_name_system.cpp
   main.cpp
   median.cpp
+  miner.cpp
   mnemonics.cpp
   mul_div.cpp
   multiexp.cpp
   net.cpp
+  node_removal.cpp
   node_server.cpp
   notify.cpp
   output_distribution.cpp
@@ -72,26 +89,42 @@ add_executable(unit_tests
   parse_address.cpp
   peer_history.cpp
   random.cpp
+  rate_votes.cpp
+  reward_split.cpp
+  reward_weights.cpp
+  rpc_bt_values.cpp
   rpc_history.cpp
+  rpc_l2_rates.cpp
+  rpc_tx_extra.cpp
   rpc_responder.cpp
   serialization.cpp
   service_nodes.cpp
+  service_nodes_bls381.cpp
+  sn_entry_format.cpp
+  sn_state_updates.cpp
   service_nodes_swarm.cpp
   sha256.cpp
   spawn.cpp
   sqlite.cpp
+  stake_amounts.cpp
+  stake_currency.cpp
   string_util.cpp
   subaddress.cpp
   test_tx_utils.cpp
   test_peerlist.cpp
   test_protocol_pack.cpp
   threadpool.cpp
+  tx_pool.cpp
+  uint128.cpp
   unbound.cpp
+  uptime_proof.cpp
   uri.cpp
   varint.cpp
   ringct.cpp
   output_selection.cpp
   vercmp.cpp
+  wallet_pruned_tx.cpp
+  wallet_sn_amounts.cpp
   ringdb.cpp
   cleared_string.cpp
   aligned.cpp)
@@ -108,7 +141,6 @@ target_link_libraries(unit_tests
     p2p
     levin_kv
     version
-    sqlitedb
     Boost::thread
     gtest
     logging

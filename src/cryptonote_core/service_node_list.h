@@ -41,6 +41,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include "blockchain_db/sqlite/reward_weights.h"
 #include "common/ipv4.h"
 #include "common/util.h"
 #include "crypto/crypto.h"
@@ -49,7 +50,9 @@
 #include "cryptonote_basic/cryptonote_basic_impl.h"
 #include "cryptonote_basic/hardfork.h"
 #include "cryptonote_config.h"
+#include "cryptonote_core/currency_rates.h"
 #include "cryptonote_core/ethereum_transactions.h"
+#include "cryptonote_core/operator_fee.h"
 #include "cryptonote_core/service_node_quorum_cop.h"
 #include "cryptonote_core/service_node_rules.h"
 #include "cryptonote_core/service_node_voting.h"
@@ -217,8 +220,6 @@ struct proof_info {
     // called).
     // - the second value is true if this proof has updated the contact info for this node (i.e. if
     //   any of edpk/ip/ports have changed).
-    // Note that this does not update the m_x25519_to_pub map if the x25519 key changes (that's the
-    // caller's responsibility).
     std::pair<bool, bool> update(
             uint64_t ts,
             std::unique_ptr<uptime_proof::Proof> new_proof,
@@ -252,9 +253,12 @@ struct pulse_sort_key {
 struct eth_stake {
     crypto::ed25519_public_key sn;
     eth::address addr;
-    cryptonote::reward_money amount;       // Original stake amount
-    cryptonote::reward_money liquidation;  // Liquidation penalty on `amount` if applicable
-    uint32_t block_height;                 // Block that the exit event was mined in
+    // The node's staking token (service_node_info::staking_token), whose currency the amounts are
+    // in: null for a node from before HF23, staked in SESH.
+    eth::address staking_token{};
+    oxen::uint128 amount;       // Original stake amount, atomic
+    oxen::uint128 liquidation;  // Liquidation penalty on `amount` if applicable
+    uint32_t block_height;      // Block that the exit event was mined in
     uint32_t tx_index;  // Index of transaction in the block that the exit event was mined in
     uint32_t contributor_index;  // Index of the contributor in the event the exit stake is for
 };
@@ -264,15 +268,6 @@ struct eth_stake {
 struct delayed_stake {
     eth_stake stake;
     uint64_t payout_height;
-};
-
-struct block_add_result {
-    // List of payable nodes. Populated when the block height is >= HF19, empty
-    // otherwise
-    std::vector<crypto::public_key> payable_nodes_hf19_onwards;
-    std::vector<eth_stake> locked_stakes;
-    std::vector<eth_stake> purged_stakes;
-    std::vector<delayed_stake> exited_stakes;
 };
 
 struct service_node_info  // registration information
@@ -287,6 +282,9 @@ struct service_node_info  // registration information
         v6_reassign_sort_keys,
         v7_decommission_reason,
         v8_ethereum_address,
+        // Adds the kind of the operator fee (portions or basis points), the staking token and the
+        // BLS12-381 key.
+        v9_fee_kind_staking_token_bls381,
         _count
     };
 
@@ -325,15 +323,15 @@ struct service_node_info  // registration information
 
     struct contributor_t {
         uint8_t version = 2;
-        uint64_t amount = 0;
-        uint64_t reserved = 0;
+        oxen::uint128 amount;
+        oxen::uint128 reserved;
         cryptonote::account_public_address address{};
         eth::address ethereum_address{};
         eth::address ethereum_beneficiary{};
         std::vector<contribution_t> locked_contributions;
 
         contributor_t() = default;
-        contributor_t(uint64_t reserved_, const cryptonote::account_public_address& address_) :
+        contributor_t(oxen::uint128 reserved_, const cryptonote::account_public_address& address_) :
                 reserved(reserved_), address(address_) {
             *this = {};
             reserved = reserved_;
@@ -377,14 +375,24 @@ struct service_node_info  // registration information
                                       // when you were last activated (i.e. as of
                                       // `active_since_height`)
     std::vector<contributor_t> contributors;
-    uint64_t total_contributed = 0;
-    uint64_t total_reserved = 0;
-    uint64_t staking_requirement = 0;
-    uint64_t portions_for_operator = 0;
+    oxen::uint128 total_contributed;
+    oxen::uint128 total_reserved;
+    oxen::uint128 staking_requirement;
+    // Before HF23 a fee_portions; from HF23 (which converts every node's) a fee_basis_points.
+    operator_fee fee = fee_portions{};
     swarm_id_t swarm_id = 0;
     cryptonote::account_public_address operator_address{};
     eth::address operator_ethereum_address{};
+    // The node's BN254 public key.  Null for a node registered with a BLS12-381 key
+    // (NewServiceNodeV3), which has no BN254 key.
     eth::bls_public_key bls_public_key{};
+    // The token the node is staked in, SESH's or the new token's, from HF23 (which sets every
+    // node's); null before HF23, where every node is staked in SESH.
+    eth::address staking_token{};
+    // The node's BLS12-381 public key as the rewards contract holds it, loaded into the contract
+    // for the nodes that registered with a BN254 key, or given in the registration of a node that
+    // registered with a BLS12-381 key.  Null until known, and always null before HF23.
+    eth::bls381_public_key bls381_public_key{};
     uint64_t last_ip_change_height = 0;  // The height of the last quorum penalty for changing IPs
     version_t version = tools::enum_top<version_t>;
     cryptonote::hf registration_hf_version = cryptonote::hf::none;
@@ -392,14 +400,24 @@ struct service_node_info  // registration information
 
     service_node_info() = default;
     bool operator==(const service_node_info&) const = default;
-    bool is_fully_funded() const { return total_contributed >= staking_requirement; }
+    // Whether the node is staked in full, at hard fork `hf_version`.  Partially funded nodes (a
+    // registration awaiting contributions) exist only in the OXEN model: they are removed at the
+    // first HF20 block, and from HF21 a registration only reaches oxend fully staked, so from HF21
+    // (feature::ETH_BLS) this is true without calculating anything.  (HF20 still checks, as the
+    // first HF20 block's leader and quorum selection run on the HF19 state, before the removal.)
+    bool is_fully_funded(cryptonote::hf hf_version) const {
+        return hf_version >= cryptonote::feature::ETH_BLS ||
+               total_contributed >= staking_requirement;
+    }
     bool is_decommissioned() const { return active_since_height < 0; }
 
-    bool is_active() const { return is_fully_funded() && !is_decommissioned(); }
+    bool is_active(cryptonote::hf hf_version) const {
+        return is_fully_funded(hf_version) && !is_decommissioned();
+    }
 
     bool is_payable(uint64_t at_height, cryptonote::network_type nettype) const {
         auto& netconf = get_config(nettype);
-        return is_active() &&
+        return is_active(cryptonote::get_network_version(nettype, at_height)) &&
                at_height >= active_since_height + netconf.SERVICE_NODE_PAYABLE_AFTER_BLOCKS &&
                staking_requirement > 0;
     }
@@ -409,13 +427,12 @@ struct service_node_info  // registration information
             cryptonote::hf hf_version,
             uint64_t block_height,
             new_state proposed_state) const;
-    bool can_be_voted_on(uint64_t block_height) const;
+    bool can_be_voted_on(cryptonote::hf hf_version, uint64_t block_height) const;
     size_t total_num_locked_contributions() const;
 
     template <class Archive>
     void serialize_object(Archive& ar) {
-        field_varint(
-                ar, "version", version, [](auto& version) { return version < version_t::_count; });
+        field_varint(ar, "version", version, [](auto& ver) { return ver < version_t::_count; });
         field_varint(ar, "registration_height", registration_height);
         field_varint(ar, "requested_unlock_height", requested_unlock_height);
         field_varint(ar, "last_reward_block_height", last_reward_block_height);
@@ -427,7 +444,17 @@ struct service_node_info  // registration information
         field_varint(ar, "total_contributed", total_contributed);
         field_varint(ar, "total_reserved", total_reserved);
         field_varint(ar, "staking_requirement", staking_requirement);
-        field_varint(ar, "portions_for_operator", portions_for_operator);
+        // Before v9 the fee can only be in portions, the only kind of fee those formats have.
+        uint8_t fee_in_basis_points = std::holds_alternative<fee_basis_points>(fee);
+        if (version >= version_t::v9_fee_kind_staking_token_bls381)
+            field_varint(
+                    ar, "fee_in_basis_points", fee_in_basis_points, [](auto f) { return f <= 1; });
+        else
+            fee_in_basis_points = 0;
+        if (fee_in_basis_points)
+            field_varint(ar, "operator_fee_basis_points", fee_of_kind<fee_basis_points>(ar).bp);
+        else
+            field_varint(ar, "portions_for_operator", fee_of_kind<fee_portions>(ar).portions);
         field(ar, "operator_address", operator_address);
         field_varint(ar, "swarm_id", swarm_id);
         if (version < version_t::v4_noproofs) {
@@ -465,21 +492,86 @@ struct service_node_info  // registration information
             field(ar, "bls_public_key", bls_public_key);
             field(ar, "operator_ethereum_address", operator_ethereum_address);
         }
+        if (version >= version_t::v9_fee_kind_staking_token_bls381) {
+            field(ar, "staking_token", staking_token);
+            field(ar, "bls381_public_key", bls381_public_key);
+        }
+
+        // A v8 record lacks only what v9 added, which has its default values (a fee in portions,
+        // no staking token, no BLS12-381 key).  Holding the record in memory at v9 means that a
+        // later change to them is written when the record is next stored.
+        if (Archive::is_deserializer && version == version_t::v8_ethereum_address)
+            version = version_t::v9_fee_kind_staking_token_bls381;
+    }
+
+  private:
+    // The fee, which is of kind Fee: when reading, made so; when writing, already so.
+    template <class Fee, class Archive>
+    Fee& fee_of_kind(Archive&) {
+        if constexpr (Archive::is_deserializer)
+            return fee.emplace<Fee>();
+        else
+            return std::get<Fee>(fee);
     }
 };
+
+// Returns why the keys in an uptime proof do not match those of the registered node it is from, or
+// nullopt if they match.  From HF23 the proof's BN254 key must be the registration's, as long as
+// proofs carry one (that is, until `bls381_active`); and once the node has a recorded BLS12-381
+// key, the proof's BLS12-381 key must be that key.
+std::optional<std::string> proof_key_mismatch(
+        const uptime_proof::Proof& proof,
+        const service_node_info& info,
+        cryptonote::hf hf_version,
+        bool bls381_active);
+
+// Returns the error to log when a service node's own BLS12-381 pubkey (`keys.pub_bls381`) differs
+// from the pubkey recorded for it from the rewards contract, or nullopt if they match or none is
+// recorded.  Such a node's uptime proofs are all rejected by the network (see proof_key_mismatch),
+// and this is what tells its operator why.
+std::optional<std::string> own_bls381_key_mismatch(
+        const service_node_keys& keys, const eth::bls381_public_key& recorded);
 
 struct service_node_address {
     crypto::public_key sn_pubkey;
     eth::bls_public_key bls_pubkey;
+    // The node's BLS12-381 key recorded from the rewards contract, or null if none is recorded.
+    eth::bls381_public_key bls381_pubkey;
     crypto::x25519_public_key x_pubkey;
     oxen::quic::ipv4 ip;
     uint16_t port;
     std::array<uint16_t, 3> version{};
+    // True for a registered service node, false for a recently removed one.
+    bool registered;
 };
 
 using pubkey_and_sninfo = std::pair<crypto::public_key, std::shared_ptr<const service_node_info>>;
 using service_nodes_infos_t =
         std::unordered_map<crypto::public_key, std::shared_ptr<const service_node_info>>;
+
+// The service nodes that joined and left a state: a node is in it from when it is registered until
+// it is finally gone (a contract-era node that is deregistered stays among the recently removed
+// nodes until its exit or purge is processed).
+struct membership_changes {
+    std::vector<crypto::public_key> joined;
+    std::vector<crypto::public_key> left;
+};
+
+struct block_add_result {
+    // The service nodes that joined and left in the block.
+    membership_changes membership;
+    // The payable nodes after the block, sorted by pubkey; empty before HF19.
+    std::vector<pubkey_and_sninfo> payable_nodes;
+    // From HF23, the weights of the payable nodes' wallets in the reward split.
+    std::shared_ptr<const cryptonote::reward_weights> reward_weights;
+    // From HF23, the pool reward of every reward currency in the block, by currency index.
+    std::vector<oxen::uint128> payouts;
+    // From HF23, the pool rate votes that passed in the block, in vote order.
+    std::vector<cryptonote::passed_vote> passed_votes;
+    std::vector<eth_stake> locked_stakes;
+    std::vector<eth_stake> purged_stakes;
+    std::vector<delayed_stake> exited_stakes;
+};
 
 struct service_node_pubkey_info {
     crypto::public_key pubkey;
@@ -547,7 +639,16 @@ struct payout {
     std::vector<payout_entry> payouts;
 };
 
-crypto::x25519_public_key snpk_to_xpk(const crypto::public_key& snpk, bool _already_locked = false);
+/// Converts a service node's pubkey (its Ed25519 key) to its X25519 pubkey, as used for quorumnet.
+/// The conversions are cached.  try_snpk_to_xpk returns nullopt for a pubkey that isn't a valid
+/// Ed25519 key (as some primary keys from before feature::SN_PK_IS_ED25519, when the primary key
+/// was separate from the Ed25519 key, are not); snpk_to_xpk throws for one.
+///
+/// For a node registered before feature::SN_PK_IS_ED25519 this is the X25519 key of its primary
+/// key, which is not the key that node used then; nothing uses those keys for that part of the
+/// chain.
+std::optional<crypto::x25519_public_key> try_snpk_to_xpk(const crypto::public_key& snpk);
+crypto::x25519_public_key snpk_to_xpk(const crypto::public_key& snpk);
 
 /// Collection of keys used by a service node
 struct service_node_keys {
@@ -573,6 +674,11 @@ struct service_node_keys {
     /// staking contract.
     eth::bls_secret_key key_bls{};
     eth::bls_public_key pub_bls;
+
+    /// BLS12-381 keypair of this service node.  (Like the x25519 key this is not stored to disk; it
+    /// is derived from the ed25519 key by eth::bls381::derive_from_ed25519).
+    eth::bls381_secret_key key_bls381{};
+    eth::bls381_public_key pub_bls381;
 };
 
 // Caches the window of block entropy for deriving round 0 pulse quorums of blocks for forming pulse
@@ -602,6 +708,16 @@ struct pulse_entropy_feeder {
     bool add_block(const cryptonote::BlockchainDB& db, const cryptonote::block& block);
     std::span<const crypto::hash> get_round0_entropy(size_t quorum_size) const;
 };
+
+struct registration_details;
+
+// True if `F` can be invoked with a const reference to each of the L2 event types (each
+// non-monostate alternative of `Variant`) followed by a const reference to an `Info`.
+template <typename F, typename Info, typename Variant = eth::event::StateChangeVariant>
+constexpr bool invocable_with_each_event = false;
+template <typename F, typename Info, typename... Event>
+constexpr bool invocable_with_each_event<F, Info, std::variant<std::monostate, Event...>> =
+        (std::invocable<F, const Event&, const Info&> && ...);
 
 class service_node_list {
   public:
@@ -638,10 +754,8 @@ class service_node_list {
     void init();
     void validate_miner_tx(const cryptonote::miner_tx_info& info) const;
     void alt_block_add(const cryptonote::block_add_info& info);
-    payout get_next_block_leader() const {
-        std::lock_guard lock{m_sn_mutex};
-        return m_state.get_next_block_leader();
-    }
+    // The next block's leader (see state_t::get_next_block_leader), at that block's hard fork.
+    payout get_next_block_leader() const;
 
     // Checks whether a service node is registered, with an optional additional check.  If the
     // service node is *not* registered at all, this returns false.  Otherwise, if `check` is
@@ -656,6 +770,19 @@ class service_node_list {
     // Queries whether the given pubkey is that of a registered, fully funded service node,
     // regardless of whether the node is currently active or decommissioned.
     bool is_funded_service_node(const crypto::public_key& pubkey) const;
+
+    // Returns true if the rewards contract's switch to BLS12-381 keys has been confirmed.
+    bool bls381_active() const {
+        std::lock_guard lock{m_sn_mutex};
+        return m_state.bls381_active;
+    }
+
+    // Returns true if every registered service node has a BLS12-381 key (see
+    // state_t::all_registered_have_bls381_key).
+    bool all_registered_have_bls381_key() const {
+        std::lock_guard lock{m_sn_mutex};
+        return m_state.all_registered_have_bls381_key();
+    }
 
     bool is_key_image_locked(
             crypto::key_image const& check_image,
@@ -705,15 +832,9 @@ class service_node_list {
     void unlock() { m_sn_mutex.unlock(); }
     bool try_lock() { return m_sn_mutex.try_lock(); }
 
-    /// Returns the primary SN pubkey associated with a x25519 pubkey.  Returns a null public key if
-    /// not found.  (Note: this is just looking up the association, not derivation).
-    ///
-    /// As of feature::SN_PK_IS_ED25519 this is looked up in the state and will always be present
-    /// (if the given pubkey actually belongs to an active service node).  Before that HF, the
-    /// pubkey will only be available if a recent proof has been received from the SN.
-    ///
-    /// Note that, as of feature::ETH_BLS, this will return a match for recently removed nodes and
-    /// so a non-null return does not necessarily mean the node is currently registered.
+    /// Returns the primary SN pubkey whose X25519 key (see snpk_to_xpk) is the given x25519 pubkey,
+    /// if that is a registered or recently removed node; otherwise a null public key.  A non-null
+    /// return therefore does not necessarily mean the node is currently registered.
     crypto::public_key find_public_key(const crypto::x25519_public_key& x25519) const;
 
     /// Returns the primary SN pubkey associated with the given BLS pubkey (HF21+).  Returns a null
@@ -732,11 +853,6 @@ class service_node_list {
 
     // Returns a pubkey of a random service node in the service node list
     crypto::public_key get_random_pubkey();
-
-    /// Initializes the x25519 map from current pubkey state; called during initialization.
-    ///
-    /// TODO Deprecated: Can be removed after HF21 (replaced with a map in the state_t object).
-    void initialize_x25519_map();
 
     /// Remote SN lookup address function for OxenMQ: given a string_view of a x25519 pubkey, this
     /// returns that service node's quorumnet contact information, if we have it, else empty string.
@@ -830,25 +946,11 @@ class service_node_list {
         }
     }
 
-    /// Copies x25519 pubkeys (as strings) of all currently registered SNs into the given output
-    /// iterator.  (Before the feature::SN_PK_IS_ED25519 hardfork this only includes SNs with known
-    /// proofs.)
-    template <std::output_iterator<std::string> OutputIt>
-    void copy_x25519_pubkeys(OutputIt out, cryptonote::network_type nettype) const {
-        std::lock_guard lock{m_sn_mutex};
-        if (cryptonote::is_hard_fork_at_least(
-                    nettype, cryptonote::feature::SN_PK_IS_ED25519, m_state.height)) {
-            for (const auto& [xpk, _ignore] : m_state.x25519_map)
-                *out++ = std::string{reinterpret_cast<const char*>(&xpk), sizeof(xpk)};
-        } else {
-            for (const auto& pk_info : m_state.service_nodes_infos) {
-                auto it = proofs.find(pk_info.first);
-                if (it == proofs.end())
-                    continue;
-                if (const auto& x2_pk = it->second.pubkey_x25519)
-                    *out++ = std::string{reinterpret_cast<const char*>(&x2_pk), sizeof(x2_pk)};
-            }
-        }
+    /// Returns true if the pubkey belongs to a recently removed node.
+    bool is_recently_removed_node(const crypto::public_key& pk) const {
+        bool found = false;
+        if_recently_removed_node(pk, [&found](const recently_removed_node&) { found = true; });
+        return found;
     }
 
     /// Iterates through `service_node_address`es (pubkeys, ip, port) of all current and expired
@@ -887,10 +989,12 @@ class service_node_list {
             cb(service_node_address{
                     pk_info.first,
                     pk_info.second->bls_public_key,
+                    pk_info.second->bls381_public_key,
                     sn_pk_is_ed25519_hf ? snpk_to_xpk(pk_info.first) : it->second.pubkey_x25519,
                     proof.public_ip,
                     proof.qnet_port,
-                    proof.version});
+                    proof.version,
+                    true});
         }
 
         if (sn_pk_is_ed25519_hf) {
@@ -905,10 +1009,12 @@ class service_node_list {
                     cb(service_node_address{
                             recently_removed_it.service_node_pubkey,
                             recently_removed_it.info.bls_public_key,
+                            recently_removed_it.info.bls381_public_key,
                             it->second.pubkey_x25519,
                             proof.public_ip,
                             proof.qnet_port,
-                            proof.version});
+                            proof.version,
+                            false});
                     continue;
                 }
 
@@ -919,28 +1025,25 @@ class service_node_list {
                 cb(service_node_address{
                         recently_removed_it.service_node_pubkey,
                         recently_removed_it.info.bls_public_key,
+                        recently_removed_it.info.bls381_public_key,
                         snpk_to_xpk(recently_removed_it.service_node_pubkey),
                         recently_removed_it.public_ip,
                         recently_removed_it.qnet_port,
-                        recently_removed_it.version});
+                        recently_removed_it.version,
+                        false});
             }
         }
     }
 
-    std::vector<pubkey_and_sninfo> active_service_nodes_infos() const {
-        std::unique_lock lock{m_sn_mutex};
-        return m_state.active_service_nodes_infos();
-    }
-    size_t active_service_nodes_count() const {
-        std::unique_lock lock{m_sn_mutex};
-        return m_state.active_service_nodes_count();
-    }
+    // The active nodes of the current state, and their number, at its hard fork
+    std::vector<pubkey_and_sninfo> active_service_nodes_infos() const;
+    size_t active_service_nodes_count() const;
 
     void set_my_service_node_keys(const service_node_keys* keys);
-    // Sets how many blocks of quorum history to keep stored, for historic get_quorum lookups: 0 =
-    // none beyond what consensus needs (default), 1 = unlimited, N = the last N blocks.  The
-    // quorums are rows of the blockchain database, read when looked up.
-    void set_quorum_history_storage(uint64_t hist_size);
+    // Sets whether to keep the quorums of every height stored forever, for historic get_quorum
+    // lookups, rather than only what consensus needs (the default).  The quorums are rows of the
+    // blockchain database, read when looked up.
+    void set_full_history(bool full);
     bool store(uint64_t state_height = 0);
 
     uptime_proof::Proof generate_uptime_proof(
@@ -954,12 +1057,17 @@ class service_node_list {
             std::array<uint16_t, 3> lokinet_version) const;
 
     bool handle_uptime_proof(
-            std::unique_ptr<uptime_proof::Proof> proof,
-            bool& my_uptime_proof_confirmation,
-            crypto::x25519_public_key& x25519_pkey);
+            std::unique_ptr<uptime_proof::Proof> proof, bool& my_uptime_proof_confirmation);
 
     std::function<void(const uptime_proof::Proof&, const crypto::x25519_public_key&)>
             snode_addr_change_notifier;
+
+    /// Given the X25519 pubkeys (as strings) of the service nodes that OxenMQ is to treat as
+    /// service nodes: the registered and recently removed nodes, while sn_keys_for_oxenmq allows.
+    /// With `full` set, `added` is the whole set, replacing what OxenMQ had; otherwise `added` and
+    /// `removed` change it.  Called with the SN list lock held.
+    std::function<void(bool full, std::vector<std::string> added, std::vector<std::string> removed)>
+            omq_sn_keys_notifier;
 
     void record_checkpoint_participation(
             crypto::public_key const& pubkey, uint64_t height, bool participated);
@@ -1078,18 +1186,6 @@ class service_node_list {
         uint32_t confirmations;
         uint32_t denials;
 
-        // Basis for confirmation points.  A initial inclusion or follow-up confirmation or denial
-        // gets this value divided by (R+1), where R is the round number (e.g. R=0 is the initial
-        // quorum; R=3 is the third backup quorum).
-        //
-        // The specific value here is the smallest number divisible by all integers from 1 to 10 so
-        // that there is no integer precision loss of scores up to the first 10 quorum rounds.  (It
-        // could go higher -- 219060189739591200 is divisible by all integers up to 42 without
-        // leading to overflow --  but doing so increases serialized size and having some small
-        // precision loss in backup quorum votes (especially beyond the first few rounds) really
-        // doesn't matter that much.
-        static constexpr uint32_t FULL_SCORE = 2 * 3 * 2 * 5 * 7 * 2 * 3;
-
         // Resolution rules:
         //
         // - we require at least 5 more (full) votes for the winning side than the losing side
@@ -1097,7 +1193,7 @@ class service_node_list {
         //   majority of votes)
         // - we require that it be resolved within 30 blocks, otherwise it loses (regarldess of the
         //   votes).
-        static constexpr uint32_t MIN_FINALIZED_DIFFERENCE = FULL_SCORE * 5;
+        static constexpr uint32_t MIN_FINALIZED_DIFFERENCE = cryptonote::L2_VOTE_FULL_SCORE * 5;
         static constexpr uint32_t MIN_FINALIZED_RATIO = 2;
         static constexpr uint64_t MAX_VOTING_BLOCKS = 30;
 
@@ -1138,7 +1234,10 @@ class service_node_list {
                 uint64_t height = 0, uint32_t confirmations = 0, uint32_t denials = 0) :
                 height_added{height}, confirmations{confirmations}, denials{denials} {}
         unconfirmed_l2_tx(uint64_t height, const cryptonote::pulse_header& pulse) :
-                unconfirmed_l2_tx{height, FULL_SCORE / (static_cast<uint32_t>(pulse.round) + 1)} {}
+                unconfirmed_l2_tx{
+                        height,
+                        cryptonote::L2_VOTE_FULL_SCORE / (static_cast<uint32_t>(pulse.round) + 1)} {
+        }
 
         template <class Archive>
         void serialize_object(Archive& ar) {
@@ -1162,7 +1261,6 @@ class service_node_list {
         bool only_loaded_quorums{false};
         service_nodes_infos_t service_nodes_infos;
         std::vector<key_image_blacklist_entry> key_image_blacklist;
-        std::unordered_map<crypto::x25519_public_key, crypto::public_key> x25519_map;
         std::unordered_map<eth::bls_public_key, crypto::public_key> bls_map;
         block_height height{0};
         // Mutable because we are allowed to (and need to) change it via std::set iterator:
@@ -1171,7 +1269,7 @@ class service_node_list {
         // The block leader of the block this state_t belongs to.  Only stored for HF20+ blocks
         // (before HF20 the winner is in the block's miner tx).  See `get_block_leader()` for a
         // method that works both before and after HF20.
-        crypto::public_key block_leader;
+        crypto::public_key block_leader = crypto::null<crypto::public_key>;
 
         // blockchaindb-global-transaction-index => confirmation metadata of unconfirmed L2 state
         // changes.  This is an *ordered* map because confirmation votes in a pulse block depend on
@@ -1189,6 +1287,13 @@ class service_node_list {
         // the default staking requirement applies.
         uint64_t staking_requirement{0};
 
+        // From HF23: the pool rate votes still pending, and those that passed in this block.
+        cryptonote::rate_votes rate_votes;
+
+        // True once a confirmed BLS381Activated event has recorded that the rewards contract has
+        // switched from BN254 to BLS12-381 keys.  It is never cleared.
+        bool bls381_active{false};
+
         service_node_list* sn_list;
 
         explicit state_t(service_node_list* snl) : sn_list{snl} {}
@@ -1199,17 +1304,21 @@ class service_node_list {
         friend bool operator<(block_height h, const state_t& s) { return h < s.height; }
 
         // Inserts/erase a service node_node_info from service_nodes_infos, with proper updating of
-        // dependent fields (such as x25519_map).
+        // dependent fields (such as bls_map).
         void insert_info(
                 const crypto::public_key& pubkey, std::shared_ptr<service_node_info>&& info_ptr);
 
         service_nodes_infos_t::iterator erase_info(
                 const service_nodes_infos_t::iterator& it, recently_removed_node::type_t exit_type);
 
-        size_t active_service_nodes_count() const;
-        std::vector<pubkey_and_sninfo> active_service_nodes_infos() const;
-        std::vector<pubkey_and_sninfo> decommissioned_service_nodes_infos()
-                const;  // return: All nodes that are fully funded *and* decommissioned.
+        // The HF23 transition of the node records: every node's (and every recently removed
+        // node's) fee becomes the basis points nearest to its portions, and its staking token SESH.
+        void convert_infos_to_hf23(cryptonote::network_type nettype);
+
+        // The nodes that are active at hard fork `hf_version` (see service_node_info::is_active),
+        // and their number
+        size_t active_service_nodes_count(cryptonote::hf hf_version) const;
+        std::vector<pubkey_and_sninfo> active_service_nodes_infos(cryptonote::hf hf_version) const;
         std::vector<pubkey_and_sninfo> payable_service_nodes_infos(
                 uint64_t height, cryptonote::network_type nettype)
                 const;  // return: All nodes that are active and have been online for a period
@@ -1233,6 +1342,11 @@ class service_node_list {
         // here includes both registered SNs and SNs in the recently expired list (i.e. left oxend,
         // but not yet confirmed gone from the contract).
         crypto::public_key find_public_key(const eth::bls_public_key& bls_pubkey) const;
+
+        // Takes an X25519 pubkey, returns the pubkey of the registered or recently removed SN that
+        // it is the X25519 key of (see snpk_to_xpk), otherwise null.  Of the two Ed25519 keys that
+        // convert to it, the one with the sign bit clear is checked first.
+        crypto::public_key find_public_key(const crypto::x25519_public_key& x25519) const;
 
         std::vector<crypto::public_key> get_expired_nodes(
                 cryptonote::BlockchainDB const& db,
@@ -1297,6 +1411,27 @@ class service_node_list {
                 cryptonote::hf hf_version,
                 uint64_t block_height,
                 const cryptonote::transaction& tx) const;
+        // The transaction of a pending L2 event and its index in the block that it was mined in.
+        struct mined_l2_tx {
+            cryptonote::transaction tx;
+            size_t tx_index;
+        };
+
+        // Adds a block's votes to the pending L2 events, and applies or drops each event that the
+        // votes finalize, adding their stakes to `result`.  `find_mined_tx` looks up a pending
+        // event's transaction from its hash and the height of the block that it was mined in.  This
+        // is the part of update_from_block that processes the votes, and expects `height` to be
+        // the block's height already.  Throws if the block is invalid, which includes the case of
+        // an activation being confirmed while a registered node has no BLS12-381 key.
+        void process_l2_votes(
+                const cryptonote::block& block,
+                cryptonote::network_type nettype,
+                const service_node_keys* my_keys,
+                const std::function<mined_l2_tx(const crypto::hash& txhash, uint64_t mined_height)>&
+                        find_mined_tx,
+                block_add_result& result,
+                bool& need_swarm_update);
+
         // Processes a newly observed ETH transaction, starting the confirmation process.  This does
         // not validate it; that happens once confirmed by the network.
         void process_new_ethereum_tx(
@@ -1335,6 +1470,31 @@ class service_node_list {
                 const confirm_metadata& confirm);
         confirm_result process_confirmed_event(
                 const eth::event::ServiceNodePurge& purge, const confirm_metadata& confirm);
+        // Pool rate votes have a tally of their own (currency_rates), never this one.
+        confirm_result process_confirmed_event(
+                const eth::event::PoolRateVote&, const confirm_metadata&) {
+            throw std::logic_error{"Internal error: a pool rate vote among the L2 state changes"};
+        }
+        // A V3 registration is refused before HF23 (feature::STAKE_CURRENCIES) and before
+        // bls381_active.
+        confirm_result process_confirmed_event(
+                const eth::event::NewServiceNodeV3& new_sn, const confirm_metadata& confirm);
+        confirm_result process_confirmed_event(
+                const eth::event::ServiceNodeExitRequestV2& rem_req,
+                const confirm_metadata& confirm);
+        confirm_result process_confirmed_event(
+                const eth::event::ServiceNodeExitV2& exit, const confirm_metadata& confirm);
+        confirm_result process_confirmed_event(
+                const eth::event::ServiceNodePurgeV2& purge, const confirm_metadata& confirm);
+        // Records each loaded key for the registered or recently removed node that it names,
+        // replacing any key recorded before; keys for nodes that oxend does not have are ignored.
+        confirm_result process_confirmed_event(
+                const eth::event::BLS381PubkeysLoaded& loaded, const confirm_metadata& confirm);
+        // Sets bls381_active.  Throws if a registered node has no BLS12-381 key: that makes the
+        // block that confirms the event invalid, which is the consensus rule that guarantees that
+        // every registered node has a key once BLS12-381 is active.
+        confirm_result process_confirmed_event(
+                const eth::event::BLS381Activated& activation, const confirm_metadata& confirm);
         confirm_result process_confirmed_event(
                 const std::monostate&,  // do-nothing fallback for "not an event" variant
                 const confirm_metadata&) {
@@ -1345,7 +1505,8 @@ class service_node_list {
         // Returns the block leader of the next block: that is, the round 0 pulse quorum leader, and
         // (before HF19) the service node that earns the service node reward for the next block.
         // Returns a payout with a null key if the next block cannot be a pulse block.
-        payout get_next_block_leader() const;
+        // `hf_version` is the next block's hard fork.
+        payout get_next_block_leader(cryptonote::hf hf_version) const;
 
         // Returns the pubkey of the block leader of *this* block: that is, the round 0 pulse quorum
         // leader, and (before HF19) the service node that earned the service node reward for this
@@ -1385,12 +1546,67 @@ class service_node_list {
         // contract staking requirement update).
         uint64_t get_staking_requirement(cryptonote::network_type nettype) const;
 
-        // Rebuilds the x25519_map and bls_map from the list of service nodes and recently removed
-        // nodes.  Does nothing if the feature::ETH_BLS fork hasn't happened for this state height.
-        void initialize_alt_pk_maps();
+        // Rebuilds the bls_map from the list of service nodes and recently removed nodes.  Does
+        // nothing if the feature::ETH_BLS fork hasn't happened for this state height.
+        void initialize_bls_map();
+
+        // Runs `f`, which changes this state, returning the service nodes that joined and left it
+        // meanwhile (see membership_changes).
+        membership_changes track_membership(const std::function<void()>& f);
+
+        // Whether the node is registered or recently removed
+        bool is_member(const crypto::public_key& pubkey) const;
+
+        // Records, while track_membership is running, whether the node was a member before this
+        // change, unless an earlier change already recorded it.  Called before anything that can
+        // add or remove the node.
+        void note_membership(const crypto::public_key& pubkey) {
+            if (membership_before.map)
+                membership_before.map->try_emplace(pubkey, is_member(pubkey));
+        }
+
+        // Whether track_membership is running on this state
+        bool tracking_membership() const { return membership_before.map; }
+
+        // Returns true if every registered service node (active or decommissioned, but not
+        // recently removed) has a BLS12-381 key.
+        bool all_registered_have_bls381_key() const;
 
       private:
+        // The parts of process_confirmed_event that the events from before and after the switch to
+        // BLS12-381 keys share, once the node is identified.
+        // A registration of a node staked in `staking_token` (from HF23).
+        confirm_result confirm_registration(
+                const registration_details& reg,
+                const eth::address& staking_token,
+                const confirm_metadata& confirm);
+        confirm_result confirm_exit_request(
+                const crypto::public_key& snode_pk, const confirm_metadata& confirm);
+        confirm_result confirm_exit(
+                std::vector<recently_removed_node>::iterator node,
+                oxen::uint128 requested_return,
+                const confirm_metadata& confirm);
+        confirm_result confirm_purge(
+                const crypto::public_key& pk, uint64_t l2_height, const confirm_metadata& confirm);
+
         mutable std::optional<service_nodes::payout> next_block_leader_cache;
+
+        // While track_membership is running, the membership before it of each node that may have
+        // changed.  It points into track_membership's frame, so a copy (or a move) of the state, or
+        // an assignment to it, never has it.
+        struct membership_tracking {
+            std::unordered_map<crypto::public_key, bool>* map = nullptr;
+
+            membership_tracking() = default;
+            membership_tracking(const membership_tracking&) {}
+            membership_tracking& operator=(const membership_tracking&) {
+                map = nullptr;
+                return *this;
+            }
+        } membership_before;
+
+        // The per-block context and stages of update_from_block.
+        struct block_updater;
     };
 
     // Can be set to true (via --dev-allow-local-ips) for debugging a new testnet on a local private
@@ -1420,6 +1636,23 @@ class service_node_list {
      */
     std::vector<bool> l2_pending_state_votes() const;
 
+    // The pool rate votes as of the current block: those pending, and those that passed in it.
+    cryptonote::rate_votes next_block_rate_votes() const;
+
+    // What a block's votes are on: the L2 state change transactions its l2_votes bits vote on, and
+    // the pool rate votes (by proposing transaction) its l2_rate_votes bits vote on, each in bit
+    // order.  These are the ones pending in the state of the block's parent.
+    struct block_vote_subjects {
+        std::vector<crypto::hash> l2_txes;
+        std::vector<std::pair<crypto::hash, cryptonote::rate_vote>> rate_votes;
+    };
+
+    // The block_vote_subjects of the block at `height` whose parent is `prev_id` (on the main chain
+    // or an alt chain), or nullopt if this list doesn't hold the parent's full state: it keeps
+    // those of the most recent blocks only.
+    std::optional<block_vote_subjects> vote_subjects(
+            uint64_t height, const crypto::hash& prev_id) const;
+
     /**
      * @brief returns the current staking requirement.
      *
@@ -1442,17 +1675,7 @@ class service_node_list {
      * early: true means break, false means continue.
      */
     template <typename F>
-        requires std::invocable<F, const eth::event::NewServiceNodeV2&, const unconfirmed_l2_tx&> &&
-                 std::invocable<F, const eth::event::ServiceNodePurge&, const unconfirmed_l2_tx&> &&
-                 std::invocable<
-                         F,
-                         const eth::event::StakingRequirementUpdated&,
-                         const unconfirmed_l2_tx&> &&
-                 std::invocable<
-                         F,
-                         const eth::event::ServiceNodeExitRequest&,
-                         const unconfirmed_l2_tx&> &&
-                 std::invocable<F, const eth::event::ServiceNodeExit&, const unconfirmed_l2_tx&>
+        requires invocable_with_each_event<F, unconfirmed_l2_tx>
     void for_each_pending_l2_state(F&& f) const {
         std::lock_guard lock{m_sn_mutex};
         for (auto& [txid, confirm_info] : m_state.unconfirmed_l2_txes) {
@@ -1536,21 +1759,32 @@ class service_node_list {
     // states that have dropped out of what is kept.  Only used when states_in_db().
     void store_state_snapshot();
 
+    // Gives OxenMQ (through omq_sn_keys_notifier) the service nodes' keys at m_state: the whole
+    // set if `changes` is null (when m_state has been replaced) or OxenMQ doesn't have them yet,
+    // otherwise those of the nodes in `changes`.  Gives nothing (clearing what OxenMQ has) where
+    // sn_keys_for_oxenmq doesn't allow it.  Requires the SN list lock.
+    void update_omq_sn_keys(const membership_changes* changes);
+
+    // Whether OxenMQ has been given the service nodes' keys (and is kept up to date with them)
+    bool m_omq_sn_keys_given = false;
+
+    // Lock order: a block being added holds the pool's and the blockchain's locks when it takes
+    // this one, and the L2 tracker holds its own with those when it does; so nothing may take the
+    // pool's, the blockchain's or the L2 tracker's lock while holding this one (take them first, or
+    // let go of this one first).  Callbacks run under it (for_each_*, if_*, access_proof) are bound
+    // by the same.
     mutable std::recursive_mutex m_sn_mutex;
     const service_node_keys* m_service_node_keys;
-    uint64_t m_store_quorum_history = 0;
-    mutable std::shared_mutex m_x25519_map_mutex;
-
-    /// Maps x25519 pubkeys to registration pubkeys + last block seen value (used for expiry)
-    std::unordered_map<crypto::x25519_public_key, std::pair<crypto::public_key, time_t>>
-            x25519_to_pub;
-    std::chrono::system_clock::time_point x25519_map_last_pruned =
-            std::chrono::system_clock::from_time_t(0);
+    bool m_full_history = false;
     std::unordered_map<crypto::public_key, proof_info> proofs;
 
     // Internal temporary storage for accelerating the book-keeping of the list that can be
     // regenerated by resetting the list.
     std::unique_ptr<struct service_node_list_transient_storage> m_transient;
+
+    // The reward weights of the latest block_add's payable nodes, which the next one reuses if its
+    // payable nodes are the same.  Guarded by m_sn_mutex.
+    cryptonote::reward_weights_cache m_reward_weights;
 
     // Stores SNL data
     state_t m_state;
@@ -1561,6 +1795,11 @@ class service_node_list {
 
     pulse_entropy_feeder pulse_entropy_feed;
 };
+
+// The binary form of a state, as the stored SN states hold it (before compression), and back (which
+// throws if `data` isn't one).
+std::string serialize_state(service_node_list::state_t& state);
+void deserialize_state(std::string_view data, service_node_list::state_t& state);
 
 struct staking_components {
     crypto::public_key service_node_pubkey;
@@ -1595,8 +1834,11 @@ struct registration_details {
         crypto::signature signature;
         crypto::ed25519_signature ed_signature;
     };
-    std::vector<eth::event::ContributorV2> eth_contributions;
+    std::vector<eth::event::Contributor> eth_contributions;
     eth::bls_public_key bls_pubkey;
+    // The BLS12-381 key of a registration of a node with a BLS12-381 key (NewServiceNodeV3), whose
+    // Ed25519 signature is of the node's pubkey and this key; null for any other registration.
+    eth::bls381_public_key bls381_pubkey{};
 };
 
 bool is_registration_tx(
@@ -1615,7 +1857,8 @@ std::optional<registration_details> reg_tx_extract_fields(const cryptonote::tran
 uint64_t offset_testing_quorum_height(quorum_type type, uint64_t height);
 
 // Converts string input values into a partially filled `registration_details`; pubkey and
-// signature will be defaulted.  Throws invalid_registration on any invalid input.
+// signature will be defaulted.  Throws invalid_registration on any invalid input, and for a hard
+// fork before 19 (whose portions-based registration commands are no longer supported).
 registration_details convert_registration_args(
         cryptonote::network_type nettype,
         cryptonote::hf hf_version,
@@ -1625,7 +1868,7 @@ registration_details convert_registration_args(
 void validate_registration(
         cryptonote::hf hf_version,
         cryptonote::network_type nettype,
-        uint64_t staking_requirement,
+        oxen::uint128 staking_requirement,
         uint64_t block_timestamp,
         const registration_details& registration);
 void validate_registration_signature(const registration_details& registration);

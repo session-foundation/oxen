@@ -4,6 +4,7 @@
 
 #include <cstdint>
 
+#include "bls/bls_aggregator.h"
 #include "bls/bls_crypto.h"
 #include "common/guts.h"
 #include "crypto/eth.h"
@@ -136,4 +137,108 @@ TEST(BLS, signatures) {
     EXPECT_NE("{}"_format(sig3), "{}"_format(sig3b));
     EXPECT_TRUE(eth::verify(devnet, sig3, pk, hash2));
     EXPECT_FALSE(eth::verify(devnet, sig3b, pk, hash2));
+}
+
+// The updateRewardsBalance message, against bytes derived independently of oxend from the
+// contract's encoding (ServiceNodeRewards.sol: abi.encodePacked(rewardTag, recipientAddress,
+// recipientRewards), with rewardTag = keccak256(abi.encodePacked("BLS_SIG_TRYANDINCREMENT_REWARD",
+// block.chainid, address(this))) and the amount a uint256), computed with ethers' solidityPacked
+// and keccak256 for mainnet's chain id (42161) and rewards contract.
+TEST(BLS, reward_message) {
+    using namespace std::literals;
+    const auto tag = eth::build_tag_hash(eth::tag::REWARD, cryptonote::network_type::MAINNET);
+    EXPECT_EQ(
+            oxenc::to_hex(tag.begin(), tag.end()),
+            "8ef21a6f151a224f0b101c51e6e587b27d26c1f4c16e72874221f0102fa68ae7");
+
+    const auto recipient =
+            tools::make_from_hex_guts<eth::address>("1111111111111111111111111111111111111111"sv);
+    const auto msg = eth::bn254_scheme::reward_message(
+            cryptonote::network_type::MAINNET, recipient, 123'456'789'012u);
+    EXPECT_EQ(
+            oxenc::to_hex(msg.begin(), msg.end()),
+            "8ef21a6f151a224f0b101c51e6e587b27d26c1f4c16e72874221f0102fa68ae7"
+            "1111111111111111111111111111111111111111"
+            "0000000000000000000000000000000000000000000000000000001cbe991a14");
+}
+
+namespace {
+eth::address token_of(uint8_t id) {
+    eth::address a{};
+    a.data_[0] = id;
+    a.data_[19] = 0xff;
+    return a;
+}
+
+std::vector<cryptonote::claim_balance> parsed_balances(std::string_view body) {
+    oxenc::bt_dict_consumer d{body};
+    return eth::consume_balances(d);
+}
+}  // namespace
+
+// The balances of a bls381.get_rewards_balances reply read back as they were written, whatever the
+// size of each amount's minimal big-endian bytes (0, as 0 has, can't be claimed but must decode).
+TEST(BLS, rewards_balances_round_trip) {
+    const std::vector<cryptonote::claim_balance> balances{
+            {token_of(1), oxen::uint128{0u}},
+            {token_of(2), oxen::uint128{5u}},                                   // 1 byte
+            {token_of(3), oxen::uint128{0x8000'0000'0000'0001u}},               // 8 bytes
+            {token_of(4), oxen::uint128{0x8000'0000'0000'0000u, 3u}},           // 16 bytes
+            {token_of(5), oxen::uint128{5u, 0x29c3'4d6a'0cbb'f640u}},           // FOLD-scale
+    };
+    oxenc::bt_dict_producer d;
+    eth::append_balances(d, balances);
+    EXPECT_EQ(parsed_balances(std::move(d).str()), balances);
+}
+
+// An amount that isn't a minimal big-endian encoding is refused: more than 16 bytes, or a leading
+// zero byte.
+TEST(BLS, rewards_balances_malformed) {
+    using namespace std::literals;
+    for (std::string_view amount : {"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11"sv,
+                                    "\x00\x01"sv,
+                                    "\x00"sv}) {
+        oxenc::bt_dict_producer d;
+        {
+            auto l = d.append_list("balances");
+            auto entry = l.append_list();
+            entry.append(tools::view_guts(token_of(1)));
+            entry.append(amount);
+        }
+        EXPECT_THROW(parsed_balances(std::move(d).str()), std::invalid_argument) << oxenc::to_hex(amount);
+    }
+}
+
+// A bls381.get_rewards_balances reply, as a service node builds it, is accepted for the request of
+// the address, balances and height that it signed, and for no other.
+TEST(BLS, rewards_balances_reply) {
+    const auto recipient = tools::make_from_guts<eth::address>(
+            "0123456789abcdef0123456789abcdef01234567"_hex);
+    const std::vector<cryptonote::claim_balance> balances{
+            {token_of(0x10), oxen::uint128{0x0b9a'c0f4'4ff3u}},
+            {token_of(0x5f), oxen::uint128{5u, 0x29c3'4d6a'0cbb'f640u}},
+    };
+    eth::bls381_signature sig;
+    for (size_t i = 0; i < sizeof(sig.data_); i++)
+        sig.data_[i] = static_cast<unsigned char>(i);
+
+    oxenc::bt_dict_producer d;
+    d.append("address", tools::view_guts(recipient));
+    eth::append_balances(d, balances);
+    d.append("height", 339);
+    d.append("signature", tools::view_guts(sig));
+    const auto reply = std::move(d).str();
+
+    eth::rewards_response<eth::bls381_scheme> request{};
+    request.addr = recipient;
+    request.balances = balances;
+    request.height = 339;
+    EXPECT_EQ(eth::parse_reward_reply(request, reply), sig);
+
+    auto other = request;
+    other.balances[1].amount += 1u;
+    EXPECT_THROW(eth::parse_reward_reply(other, reply), std::runtime_error);
+    other = request;
+    other.height = 340;
+    EXPECT_THROW(eth::parse_reward_reply(other, reply), std::runtime_error);
 }

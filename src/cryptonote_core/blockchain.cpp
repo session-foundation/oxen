@@ -57,18 +57,21 @@
 #include "common/string_util.h"
 #include "common/systemd.h"
 #include "common/threadpool.h"
+#include "common/uint128.h"
 #include "common/util.h"
 #include "common/varint.h"
 #include "crypto/crypto.h"
-#include "crypto/int-util.h"
 #include "cryptonote_basic/cryptonote_basic_impl.h"
 #include "cryptonote_basic/hardfork.h"
 #include "cryptonote_config.h"
 #include "cryptonote_core.h"
+#include "currency_rates.h"
 #include "ethereum_transactions.h"
 #include "l2_tracker/events.h"
 #include "logging/oxen_logger.h"
+#include "node_removal.h"
 #include "oxen/log.hpp"
+#include "oxen_economy.h"
 #include "ringct/rctSigs.h"
 #include "ringct/rctTypes.h"
 #include "service_node_list.h"
@@ -1430,7 +1433,9 @@ difficulty_type Blockchain::get_difficulty_for_next_block(bool pulse) {
             m_cache.m_timestamps,
             m_cache.m_difficulties,
             tools::to_seconds(get_config(m_nettype).TARGET_BLOCK_TIME),
-            difficulty_mode(m_nettype, chain_height));
+            difficulty_mode(m_nettype, chain_height),
+            m_nettype,
+            chain_height);
 
     m_cache.m_timestamps_and_difficulties_height = chain_height;
 
@@ -1730,14 +1735,18 @@ difficulty_type Blockchain::get_difficulty_for_alternative_chain(
         }
     }
 
-    // calculate the difficulty target for the block and return it
-    uint64_t height =
-            (alt_chain.size() ? alt_chain.front().height : alt_block_height) + alt_chain.size() + 1;
+    // alt_chain is the block's predecessors on its branch, oldest first
+    const uint64_t height =
+            alt_chain.size() ? alt_chain.front().height + alt_chain.size() : alt_block_height;
     return next_difficulty_v2(
             timestamps,
             cumulative_difficulties,
             tools::to_seconds(get_config(m_nettype).TARGET_BLOCK_TIME),
-            difficulty_mode(m_nettype, height));
+            // The next block's height, unlike on the main chain; that differs only for single
+            // heights at the HF10, HF12 and HF16 boundaries, all long since checkpointed.
+            difficulty_mode(m_nettype, height + 1),
+            m_nettype,
+            height);
 }
 //------------------------------------------------------------------
 // This function does a sanity check on basic things that all miner
@@ -1853,6 +1862,18 @@ bool Blockchain::validate_block_rewards(
             return false;
         }
 
+        // From HF23 the block has no reward or l2_reward: each currency's rate in its l2_rates must
+        // be within a block's step of the currency's previous rate.
+        if (b.major_version >= feature::CURRENCY_RATES) {
+            try {
+                check_rates(next_block_rate_context().prev, b.l2_rates);
+            } catch (const std::exception& e) {
+                log::error(logverify, "Block at height {} is invalid: {}", height, e.what());
+                return false;
+            }
+            return true;
+        }
+
         // The block's l2_reward published to the network is only permitted to change slightly from
         // the previous block's value.
         uint64_t min_l2r, max_l2r;
@@ -1875,7 +1896,8 @@ bool Blockchain::validate_block_rewards(
 
         // The block must also claim the correct (actual) block reward to be paid out at this
         // height, which is the minimum of the last 15 blocks.
-        if (auto expected_reward = eth_consensus_reward(height); b.reward != expected_reward) {
+        if (auto expected_reward = eth_consensus_reward(db(), m_nettype, height);
+            b.reward != expected_reward) {
             log::error(
                     logverify,
                     "block reward for height {} is incorrect; block has {} but expected {}",
@@ -1904,6 +1926,7 @@ bool Blockchain::validate_block_rewards(
     }
 
     oxen_block_reward_context block_reward_context = {};
+    block_reward_context.nettype = m_nettype;
     block_reward_context.fee = fee;
     block_reward_context.height = height;
     if (!calc_batched_governance_reward(height, block_reward_context.batched_governance)) {
@@ -1999,14 +2022,7 @@ bool Blockchain::validate_block_rewards(
         return false;
     }
 
-    if (version < hf::hf19_reward_batching) {
-        if (money_in_use < reward_parts.miner_fee) {
-            log::error(logcat, "base reward calculation bug");
-            return false;
-        }
-        base_reward = money_in_use - reward_parts.miner_fee;
-
-    } else {  // HF19-20
+    if (version >= hf::hf19_reward_batching) {  // HF19-20
         if (b.reward != reward_parts.miner_fee + reward_parts.service_node_total) {
             log::error(
                     logverify,
@@ -2017,13 +2033,20 @@ bool Blockchain::validate_block_rewards(
                     print_money(reward_parts.miner_fee));
             return false;
         }
+    } else {
+        if (money_in_use < reward_parts.miner_fee) {
+            log::error(logcat, "base reward calculation bug");
+            return false;
+        }
+        base_reward = money_in_use - reward_parts.miner_fee;
     }
 
     return true;
 }
 
-uint64_t Blockchain::eth_consensus_reward(uint64_t height) const {
-    auto eth_height = hard_fork_begins(m_nettype, feature::ETH_BLS);
+uint64_t cryptonote::eth_consensus_reward(
+        const BlockchainDB& db, network_type nettype, uint64_t height) {
+    auto eth_height = hard_fork_begins(nettype, feature::ETH_BLS);
     if (!eth_height || height < *eth_height)
         return 0;
     if (height < *eth_height + L2_REWARD_CONSENSUS_BLOCKS)
@@ -2031,7 +2054,7 @@ uint64_t Blockchain::eth_consensus_reward(uint64_t height) const {
 
     size_t count = 0;
     uint64_t min_l2_reward = std::numeric_limits<uint64_t>::max();
-    bool okay = db().for_blocks_range(
+    bool okay = db.for_blocks_range(
             height - L2_REWARD_CONSENSUS_BLOCKS,
             height - 1,
             [&count, &min_l2_reward](
@@ -2049,6 +2072,96 @@ uint64_t Blockchain::eth_consensus_reward(uint64_t height) const {
                 "blockchain db"};
 
     return min_l2_reward;
+}
+
+std::vector<oxen::uint128> cryptonote::block_rates(
+        const BlockchainDB& db, uint64_t height, size_t count) {
+    std::vector<oxen::uint128> rates(count);
+    auto header = db.get_block_header_from_height(height);
+    if (header.major_version >= feature::CURRENCY_RATES)
+        std::copy_n(
+                header.l2_rates.begin(), std::min(count, header.l2_rates.size()), rates.begin());
+    return rates;
+}
+
+std::vector<oxen::uint128> cryptonote::previous_rates(
+        const BlockchainDB& db,
+        uint64_t height,
+        std::span<const eth::address> tokens,
+        const rate_votes& votes) {
+    auto prev = block_rates(db, height - 1, tokens.size());
+    for (const auto& [id, vote] : votes) {
+        if (!vote.passed)
+            continue;
+        auto it = std::ranges::find(tokens, vote.token);
+        if (it == tokens.end())
+            throw std::logic_error{
+                    "Internal error: no currency for the passed pool rate vote {}"_format(id)};
+        prev[it - tokens.begin()] = vote.rate;
+    }
+    return prev;
+}
+
+std::vector<oxen::uint128> cryptonote::pool_rewards(
+        const BlockchainDB& db, uint64_t height, size_t count) {
+    const uint64_t first = height - std::min(height, L2_REWARD_CONSENSUS_BLOCKS);
+    if (first == height)
+        return std::vector<oxen::uint128>(count);
+    auto rewards = block_rates(db, first, count);
+    for (uint64_t h = first + 1; h < height; h++) {
+        const auto rates = block_rates(db, h, count);
+        for (size_t c = 0; c < count; c++)
+            rewards[c] = std::min(rewards[c], rates[c]);
+    }
+    return rewards;
+}
+
+std::vector<cryptonote::currency_block_reward> cryptonote::block_rewards(
+        const BlockchainDB& db, const RewardsDB& rewards, network_type nettype, uint64_t height) {
+    if (height >= db.height())
+        throw std::out_of_range{"Block {} isn't in the chain"_format(height)};
+    const auto header = db.get_block_header_from_height(height);
+    if (header.major_version < feature::ETH_BLS)
+        throw std::invalid_argument{"Block {} is from before HF21"_format(height)};
+
+    const auto tokens = rewards.currency_tokens();
+    std::vector<currency_block_reward> result;
+    if (header.major_version >= feature::CURRENCY_RATES) {
+        const size_t count = header.l2_rates.size();
+        const auto pool = pool_rewards(db, height, count);
+        const auto hf23 = hard_fork_begins(nettype, feature::WEIGHTED_REWARD_SPLIT);
+        for (size_t c = 0; c < count; c++)
+            result.push_back(
+                    {.token = tokens.at(c),
+                     .pool_emission = header.l2_rates[c],
+                     .pool_reward = pool[c],
+                     .fixed_reward = c == FOLD_INDEX && hf23
+                                           ? oxen::fold_base_emission(height - *hf23)
+                                           : oxen::uint128{}});
+    } else {
+        result.push_back(
+                {.token = tokens.at(SESH_INDEX),
+                 .pool_emission = header.l2_reward,
+                 .pool_reward = eth_consensus_reward(db, nettype, height)});
+    }
+    if (auto record = rewards.block_record(height))
+        for (const auto& r : *record)
+            if (r.currency < result.size())
+                result[r.currency].split =
+                        currency_block_reward::split_record{r.credited, r.carried};
+    return result;
+}
+
+rate_context Blockchain::next_block_rate_context() {
+    // So that everything read is as of one top block (the template and block validation already
+    // hold this; a pulse validator doesn't)
+    std::unique_lock lock{*this};
+    rate_context ctx;
+    ctx.tokens = rewards_db().currency_tokens();
+    ctx.votes = service_node_list.next_block_rate_votes();
+    ctx.prev = previous_rates(*m_db, m_db->height(), ctx.tokens, ctx.votes);
+    ctx.sesh_window = in_sesh_window(m_nettype, m_db->height());
+    return ctx;
 }
 
 std::pair<uint64_t, uint64_t> Blockchain::l2_reward_range(uint64_t height) const {
@@ -2154,6 +2267,53 @@ bool Blockchain::create_block_template_internal(
     if (hf_version >= cryptonote::feature::ETH_BLS) {
         b.l2_height = m_l2_tracker->get_safe_height();
         l2_mempool_max = b.l2_height;
+
+        eth::L2Tracker::L2Heights l2_heights = m_l2_tracker->get_l2_heights();
+        if (l2_heights.synced < b.l2_height) {  // Haven't synced the logs for this height yet
+            log::error(
+                    logcat,
+                    "Block template uses L2 height {} which is not synced in the L2 tracker yet. "
+                    "The L2 tracker's current latest/synced height is {}/{}",
+                    b.l2_height,
+                    l2_heights.latest,
+                    l2_heights.synced);
+            return false;
+        }
+    }
+
+    std::optional<std::vector<eth::currency_rate>> reading;
+    std::optional<rate_context> rates;
+    if (hf_version >= feature::CURRENCY_RATES) {
+        reading = m_l2_tracker->get_reward_rates(b.l2_height);
+        if (!reading) {
+            log::error(
+                    logcat,
+                    "L2 Tracker has no reward rates reading for L2 height {}; unable to create "
+                    "a block",
+                    b.l2_height);
+            return false;
+        }
+        rates = next_block_rate_context();
+
+        // Our proposals go in our own mempool (not relayed: pulse validators make the same ones
+        // from their own reading) before filling the template, which then takes them (see
+        // tx_memory_pool::is_transaction_ready_to_go) within the block weight limit.
+        const auto& netconf = get_config(m_nettype);
+        for (const auto& [token, rate] :
+             rates->proposals(*reading, netconf.POOL_RATE_VOTE_TRIGGER_BP)) {
+            eth::event::PoolRateVote vote{b.l2_height};
+            vote.token = token;
+            vote.rate = rate;
+            auto tx = eth::make_event_tx(hf_version, vote);
+            tx_verification_context tvc{};
+            if (!tx_pool.have_tx(get_transaction_hash(tx)) &&
+                !tx_pool.add_tx(tx, tvc, tx_pool_options::new_tx(true), hf_version))
+                log::error(
+                        logcat,
+                        "Failed to add our proposal {} to the mempool: {}",
+                        vote.to_string(),
+                        print_tx_verification_context(tvc));
+        }
     }
 
     // Add transactions in mempool to block
@@ -2195,33 +2355,26 @@ bool Blockchain::create_block_template_internal(
     }
 
     if (hf_version >= cryptonote::feature::ETH_BLS) {
-        eth::L2Tracker::L2Heights l2_heights = m_l2_tracker->get_l2_heights();
-        if (l2_heights.synced < b.l2_height) {  // Haven't synced the logs for this height yet
-            log::error(
-                    logcat,
-                    "Block template uses L2 height {} which is not synced in the L2 tracker yet. "
-                    "The L2 tracker's current latest/synced height is {}/{}",
-                    b.l2_height,
-                    l2_heights.latest,
-                    l2_heights.synced);
-            return false;
-        }
+        if (hf_version >= feature::CURRENCY_RATES) {
+            b.l2_rates = rates->expected_rates(*reading);
+            b.l2_rate_votes = rates->vote_bits(*reading);
+        } else {
+            auto actual_reward = m_l2_tracker->get_reward_rate(b.l2_height);
+            if (!actual_reward) {
+                log::error(
+                        logcat,
+                        "L2 Tracker failed to retrieve the current block reward; unable to create "
+                        "a block");
+                return false;
+            }
 
-        auto actual_reward = m_l2_tracker->get_reward_rate(b.l2_height);
-        if (!actual_reward) {
-            log::error(
-                    logcat,
-                    "L2 Tracker failed to retrieve the current block reward; unable to create a "
-                    "block");
-            return false;
+            // Clamp the l2_reward value into the maximum allowed range by the chain (this means
+            // sudden pool reward changes will only show up gradually in l2_reward, but prevents
+            // abuse by faulty/compromised L2 providers or pulse quorums).
+            auto l2r_range = l2_reward_range(height);
+            b.l2_reward = std::clamp(*actual_reward, l2r_range.first, l2r_range.second);
+            b.reward = eth_consensus_reward(db(), m_nettype, height);
         }
-
-        // Clamp the l2_reward value into the maximum allowed range by the chain (this means sudden
-        // pool reward changes will only show up gradually in l2_reward, but prevents abuse by
-        // faulty/compromised L2 providers or pulse quorums).
-        auto l2r_range = l2_reward_range(height);
-        b.l2_reward = std::clamp(*actual_reward, l2r_range.first, l2r_range.second);
-        b.reward = eth_consensus_reward(height);
         b.l2_votes = service_node_list.l2_pending_state_votes();
         b._height = height;
 
@@ -3670,7 +3823,8 @@ bool Blockchain::find_blockchain_supplement(
                                  : crypto::null<crypto::hash>;
         std::vector<std::string> txs;
         if (pruned) {
-            if (!m_db->get_pruned_tx_blobs_from(b.tx_hashes.front(), b.tx_hashes.size(), txs)) {
+            if (!b.tx_hashes.empty() &&
+                !m_db->get_pruned_tx_blobs_from(b.tx_hashes.front(), b.tx_hashes.size(), txs)) {
                 log::error(logcat, "Failed to retrieve all transactions needed");
                 return false;
             }
@@ -3727,204 +3881,53 @@ void Blockchain::flush_invalid_blocks() {
     m_invalid_blocks.clear();
 }
 
+template <typename Key>
+bool Blockchain::is_removable(const Key& key, bool liquidatable) const {
+    constexpr bool bn254 = std::is_same_v<Key, eth::bls_public_key>;
+    node_removal_facts facts;
+
+    service_node_list.for_each_recently_removed_node([&](const auto& node) {
+        bool match;
+        if constexpr (bn254)
+            // A node registered with a BLS12-381 key has no BN254 key, and so is not removable
+            // with a BN254 signature.
+            match = node.info.bls_public_key && key == node.info.bls_public_key;
+        else
+            match = key == node.service_node_pubkey;
+        if (match)
+            facts.liquidation_height = node.liquidation_height;
+        return match;
+    });
+
+    if (!facts.liquidation_height) {
+        service_node_list.for_each_pending_l2_state([&](const auto& event, const auto&) {
+            if (registers(event, key))
+                facts.pending_registration = true;
+            return facts.pending_registration;
+        });
+        if constexpr (bn254)
+            facts.registered = static_cast<bool>(service_node_list.find_public_key_registered(key));
+        else
+            facts.registered = service_node_list.is_service_node(key);
+        if (m_l2_tracker)
+            facts.in_contract = m_l2_tracker->is_in_contract(key);
+    }
+
+    return node_removable(
+            facts,
+            get_current_blockchain_height(),
+            liquidatable,
+            bn254 ? "BLS pubkey {}"_format(key) : "Service node {}"_format(key));
+}
+
 bool Blockchain::is_node_removable(const eth::bls_public_key& bls_pubkey, bool liquidatable) const {
-    // Case 1: recently removed nodes
-    bool recently_removed = false;
-    uint64_t liquid_height = 0;
-    service_node_list.for_each_recently_removed_node([&](const auto& node) {
-        assert(node.info.bls_public_key &&
-               "Invalid null key got inserted into the recently removed list");
-        if (bls_pubkey == node.info.bls_public_key) {
-            recently_removed = true;
-            liquid_height = node.liquidation_height;
-            return true;
-        }
-        return false;
-    });
-
-    if (recently_removed) {
-        if (liquidatable) {
-            bool is_liq = get_current_blockchain_height() >= liquid_height;
-            log::debug(
-                    logcat,
-                    "{} is removable {} liquidatable: recently removed node with liq. height {}",
-                    bls_pubkey,
-                    is_liq ? "and" : "but not",
-                    liquid_height);
-            // The only difference between liquidatable and removable is that a non-liquidatable but
-            // removal node is one that exists in recently removed nodes, and the liquidation height
-            // is not yet reached.  (If we didn't find it in recently_removed, then removable and
-            // liquidatable status are the same and so we don't have to worry about liquidatable
-            // below this).
-            return is_liq;
-        }
-
-        log::debug(logcat, "{} is a removable, recently removed node", bls_pubkey);
-        return true;
-    }
-
-    bool pending_reg = false;
-    service_node_list.for_each_pending_l2_state(
-            [&]<typename Event>(const Event& e, const auto& /*vote_info*/) {
-                if constexpr (std::is_same_v<Event, eth::event::NewServiceNodeV2>) {
-                    if (e.bls_pubkey == bls_pubkey) {
-                        pending_reg = true;
-                        return true;
-                    }
-                    return false;
-                } else {
-                    static_assert(
-                            std::is_same_v<Event, eth::event::ServiceNodeExitRequest> ||
-                            std::is_same_v<Event, eth::event::ServiceNodeExit> ||
-                            std::is_same_v<Event, eth::event::StakingRequirementUpdated> ||
-                            std::is_same_v<Event, eth::event::ServiceNodePurge>);
-                }
-            });
-
-    // Incoming, unconfirmed registrations are not removable:
-    if (pending_reg) {
-        log::debug(
-                logcat,
-                "{} is not removable: found a pending but unconfirmed new service node event with "
-                "that BLS pubkey",
-                bls_pubkey);
-        return false;
-    }
-
-    // Case 2: not in the registered SN list, recently removed, or incoming unconfirmed, but *is* in
-    // the contract: this is both removable and liquidatable.
-    if (service_node_list.find_public_key_registered(bls_pubkey)) {
-        log::debug(
-                logcat,
-                "{} is not removable: pubkey belongs to a registered service node",
-                bls_pubkey);
-        return false;
-    }
-
-    if (!m_l2_tracker) {
-        log::debug(
-                logcat,
-                "No L2 tracker configured; skipping in-contract-but-not-oxend removable check of "
-                "{}",
-                bls_pubkey);
-        return false;
-    }
-
-    if (m_l2_tracker->is_in_contract(bls_pubkey).value_or(false)) {
-        log::debug(
-                logcat, "{} is removable: found in contract but not in oxend SN list", bls_pubkey);
-        return true;
-    }
-
-    log::debug(
-            logcat,
-            "{} is not removable: BLS pubkey is neither registered, nor found in L2 contract",
-            bls_pubkey);
-    return false;
+    return is_removable(bls_pubkey, liquidatable);
 }
 
-std::unordered_map<eth::bls_public_key, bool> Blockchain::get_removable_nodes() const {
-    std::unordered_map<eth::bls_public_key, bool> result;
-
-    const uint64_t height = get_current_blockchain_height();
-
-    log::debug(logcat, "Looking for removable nodes @ height {}", height);
-
-    // Case 1: recently removed nodes
-    size_t liq_count = 0;
-    service_node_list.for_each_recently_removed_node([&](const auto& node) {
-        assert(node.info.bls_public_key &&
-               "Invalid null key got inserted into the recently removed list");
-        const auto& blspk = node.info.bls_public_key;
-        bool liquidatable = height >= node.liquidation_height;
-        result.emplace(blspk, liquidatable);
-        if (liquidatable)
-            ++liq_count;
-        log::trace(
-                logcat,
-                "- {} @ {}:{} is {} (recently {} node @ height {})",
-                blspk,
-                node.public_ip,
-                node.qnet_port,
-                liquidatable ? "removable & liquidatable (since {})"_format(node.liquidation_height)
-                             : "removable",
-                node.type == service_nodes::service_node_list::recently_removed_node::type_t::
-                                        deregister
-                        ? "dereg"
-                        : "expired",
-                node.height);
-    });
-
-    log::debug(
-            logcat,
-            "Found {} removable ({} liquidatable) recently removed nodes",
-            result.size(),
-            liq_count);
-
-    if (!m_l2_tracker)
-        return result;
-
-    // Case 2: missing-from-oxend SN list pubkeys
-    auto contract_extra = m_l2_tracker->all_contract_pubkeys();
-
-    const auto n_contract = contract_extra.size();
-
-    // Remove anything we found via recently removed nodes:
-    for (const auto& [blspk, _liq] : result)
-        contract_extra.erase(blspk);
-
-    // Remove registered service nodes:
-    service_node_list.for_each_service_node([&](const auto& /*snpk*/, const auto& sni) {
-        contract_extra.erase(sni.bls_public_key);
-    });
-
-    const auto n_post_reg = contract_extra.size();
-
-    // Remove unconfirmed, incoming new service nodes:
-    service_node_list.for_each_pending_l2_state(
-            [&]<typename Event>(const Event& e, const auto& /*vote_info*/) {
-                if constexpr (std::is_same_v<Event, eth::event::NewServiceNodeV2>) {
-                    contract_extra.erase(e.bls_pubkey);
-                } else {
-                    static_assert(
-                            std::is_same_v<Event, eth::event::ServiceNodeExitRequest> ||
-                            std::is_same_v<Event, eth::event::ServiceNodeExit> ||
-                            std::is_same_v<Event, eth::event::StakingRequirementUpdated> ||
-                            std::is_same_v<Event, eth::event::ServiceNodePurge>);
-                }
-            });
-
-    // Everything left is something we don't have or a recently removed node; we emplace here with
-    // true (for liquidatable), but rely on emplace failing in the case of a recently removed nodes
-    // we already recorded (so that we don't flip a non-liquidatable node's value to true).
-    for (const auto& blspk : contract_extra)
-        if (result.emplace(blspk, true).second /*inserted*/)
-            ++liq_count;
-
-    const auto n_post_unconf = contract_extra.size();
-
-    log::debug(
-            logcat,
-            "Found {}/{} removable contract nodes: {} registered or recent, {} unconfirmed "
-            "registrations",
-            n_post_unconf,
-            n_contract,
-            n_post_reg - n_contract,
-            n_post_unconf - n_post_reg);
-    log::debug(
-            logcat, "Total removable node count: {} ({} liquidatable)", result.size(), liq_count);
-
-#ifndef NDEBUG
-    for (const auto& extra : contract_extra)
-        log::trace(
-                logcat,
-                "- {} is removable (found in contract but not found in "
-                "registered/recent/unconfirmed  registrations)",
-                extra);
-#endif
-
-    return result;
+bool Blockchain::is_node_removable(const crypto::public_key& sn_pubkey, bool liquidatable) const {
+    return is_removable(sn_pubkey, liquidatable);
 }
+
 //------------------------------------------------------------------
 bool Blockchain::have_block(const crypto::hash& id) const {
     log::trace(logcat, "Blockchain::{}", __func__);
@@ -4878,7 +4881,6 @@ uint64_t Blockchain::get_fee_quantization_mask() {
 //------------------------------------------------------------------
 byte_and_output_fees Blockchain::get_dynamic_base_fee(uint64_t block_reward, hf version) {
     byte_and_output_fees fees{0, 0};
-    uint64_t hi, &lo = fees.first;
 
     if (version >= feature::PER_BYTE_FEE) {
         // fee = block_reward * DYNAMIC_FEE_REFERENCE_TRANSACTION_WEIGHT /
@@ -4897,11 +4899,9 @@ byte_and_output_fees Blockchain::get_dynamic_base_fee(uint64_t block_reward, hf 
         const uint64_t reference_fee = version != feature::INCREASE_FEE
                                              ? DYNAMIC_FEE_REFERENCE_TRANSACTION_WEIGHT
                                              : old::DYNAMIC_FEE_REFERENCE_TRANSACTION_WEIGHT_V12;
-        lo = mul128(block_reward, reference_fee, &hi);
-        div128_32(hi, lo, BLOCK_GRANTED_FULL_REWARD_ZONE, &hi, &lo);
-        div128_32(hi, lo, BLOCK_GRANTED_FULL_REWARD_ZONE, &hi, &lo);
-        assert(hi == 0);
-        lo /= 5;
+        const auto scaled = oxen::uint128{block_reward} * reference_fee /
+                            BLOCK_GRANTED_FULL_REWARD_ZONE / BLOCK_GRANTED_FULL_REWARD_ZONE;
+        fees.first = scaled.to_u64() / 5;
 
         if (version >= hf::hf18)
             fees.second = FEE_PER_OUTPUT_V18;
@@ -4911,25 +4911,14 @@ byte_and_output_fees Blockchain::get_dynamic_base_fee(uint64_t block_reward, hf 
         return fees;
     }
 
-    lo = mul128(old::DYNAMIC_FEE_PER_KB_BASE_FEE_V5, block_reward, &hi);
-    static_assert(
-            old::DYNAMIC_FEE_PER_KB_BASE_BLOCK_REWARD % 1000000 == 0,
-            "DYNAMIC_FEE_PER_KB_BASE_BLOCK_REWARD must be divisible by 1000000");
-    static_assert(
-            old::DYNAMIC_FEE_PER_KB_BASE_BLOCK_REWARD / 1000000 <=
-                    std::numeric_limits<uint32_t>::max(),
-            "DYNAMIC_FEE_PER_KB_BASE_BLOCK_REWARD is too large");
-
-    // divide in two steps, since the divisor must be 32 bits, but
-    // DYNAMIC_FEE_PER_KB_BASE_BLOCK_REWARD isn't
-    div128_32(hi, lo, old::DYNAMIC_FEE_PER_KB_BASE_BLOCK_REWARD / 1000000, &hi, &lo);
-    div128_32(hi, lo, 1000000, &hi, &lo);
-    assert(hi == 0);
+    const uint64_t fee = (oxen::uint128{old::DYNAMIC_FEE_PER_KB_BASE_FEE_V5} * block_reward /
+                          old::DYNAMIC_FEE_PER_KB_BASE_BLOCK_REWARD)
+                                 .to_u64();
 
     // quantize fee up to 8 decimals
     uint64_t mask = get_fee_quantization_mask();
-    uint64_t qlo = (lo + mask - 1) / mask * mask;
-    log::debug(logcat, "lo {}, qlo {}, mask {}", print_money(lo), print_money(qlo), mask);
+    uint64_t qlo = (fee + mask - 1) / mask * mask;
+    log::debug(logcat, "lo {}, qlo {}, mask {}", print_money(fee), print_money(qlo), mask);
 
     fees.first = qlo;
     return fees;
@@ -5003,6 +4992,7 @@ byte_and_output_fees Blockchain::get_current_base_fee() const {
     uint64_t base_reward, base_reward_unpenalized;
     // Can't fail: a 1-byte block is never too big
     get_base_block_reward(
+            m_nettype,
             1,
             already_generated_coins,
             base_reward,

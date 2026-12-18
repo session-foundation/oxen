@@ -3,16 +3,18 @@
 #include <oxenc/endian.h>
 
 #include <boost/lexical_cast.hpp>
-#include <cfenv>
 #include <limits>
 #include <utility>
 #include <vector>
 
+#include "common/div_exp2.h"
 #include "common/oxen.h"
 #include "common/string_util.h"
-#include "crypto/int-util.h"
+#include "common/uint128.h"
+#include "cryptonote_basic/double_rounding.h"
 #include "cryptonote_basic/hardfork.h"
 #include "cryptonote_config.h"
+#include "network_config/network_config.h"
 #include "networks.h"
 #include "oxen_economy.h"
 
@@ -25,67 +27,42 @@ using namespace oxen;
 
 static auto logcat = log::Cat("service_nodes");
 
-template <cryptonote::network_type Net>
-static constexpr bool has_valid_parameters() {
-    constexpr auto& conf = get_config(Net);
+// Some sanity checks on the recommission credit value:
+static_assert(
+        RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT, 0) <= DECOMMISSION_MAX_CREDIT,
+        "Max recommission credit should not be higher than DECOMMISSION_MAX_CREDIT");
 
-    // Some sanity checks on the recommission credit value:
-    static_assert(
-            RECOMMISSION_CREDIT(conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT), 0) <=
-                    conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT),
-            "Max recommission credit should not be higher than DECOMMISSION_MAX_CREDIT");
+// These are by no means exhaustive, but will at least catch simple mistakes
+static_assert(
+        RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT, DECOMMISSION_MAX_CREDIT) <=
+                        RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT, DECOMMISSION_MAX_CREDIT / 2) &&
+                RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT, DECOMMISSION_MAX_CREDIT / 2) <=
+                        RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT, 0) &&
+                RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT / 2, DECOMMISSION_MAX_CREDIT / 2) <=
+                        RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT / 2, 0),
+        "Recommission credit should be (weakly) decreasing in the length of decommissioning");
+static_assert(
+        RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT / 2, 1) <=
+                        RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT, 1) &&
+                RECOMMISSION_CREDIT(0, 1) <= RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT / 2, 1),
+        "Recommission credit should be (weakly) increasing in initial credit blocks");
 
-    // These are by no means exhaustive, but will at least catch simple mistakes
-    static_assert(
-            RECOMMISSION_CREDIT(
-                    conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT),
-                    conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT)) <=
-                            RECOMMISSION_CREDIT(
-                                    conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT),
-                                    conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT) / 2) &&
-                    RECOMMISSION_CREDIT(
-                            conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT),
-                            conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT) / 2) <=
-                            RECOMMISSION_CREDIT(conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT), 0) &&
-                    RECOMMISSION_CREDIT(
-                            conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT) / 2,
-                            conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT) / 2) <=
-                            RECOMMISSION_CREDIT(conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT) / 2, 0),
-            "Recommission credit should be (weakly) decreasing in the length of decommissioning");
-    static_assert(
-            RECOMMISSION_CREDIT(conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT) / 2, 1) <=
-                            RECOMMISSION_CREDIT(conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT), 1) &&
-                    RECOMMISSION_CREDIT(0, 1) <=
-                            RECOMMISSION_CREDIT(conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT) / 2, 1),
-            "Recommission credit should be (weakly) increasing in initial credit blocks");
-
-    // This one actually could be supported (i.e. you can have negative credit and have to crawl out
-    // of that hole), but the current code is entirely untested as to whether or not that actually
-    // works.
-    static_assert(
-            RECOMMISSION_CREDIT(conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT), 0) >= 0 &&
-                    RECOMMISSION_CREDIT(
-                            conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT),
-                            conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT)) >= 0 &&
-                    RECOMMISSION_CREDIT(
-                            conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT),
-                            2 * conf.BLOCKS_IN(DECOMMISSION_MAX_CREDIT)) >=
-                            0,  // delayed recommission that overhangs your time
-            "Recommission credit should not be negative");
-
-    return true;
-}
-
-static_assert([]<size_t... I>(std::index_sequence<I...>) {
-    return (has_valid_parameters<ALL_NETWORKS[I]>() && ...);
-}(std::make_index_sequence<ALL_NETWORKS.size()>{}));
+// This one actually could be supported (i.e. you can have negative credit and have to crawl out of
+// that hole), but the current code is entirely untested as to whether or not that actually works.
+static_assert(
+        RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT, 0) >= 0 &&
+                RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT, DECOMMISSION_MAX_CREDIT) >= 0 &&
+                RECOMMISSION_CREDIT(DECOMMISSION_MAX_CREDIT, 2 * DECOMMISSION_MAX_CREDIT) >=
+                        0,  // delayed recommission that overhangs your time
+        "Recommission credit should not be negative");
 
 uint64_t get_default_staking_requirement(cryptonote::network_type nettype, hf hardfork) {
     assert(hardfork >= hf::hf16_pulse);
     if (hardfork >= feature::ETH_BLS)
-        return nettype == network_type::MAINNET  ? SESH_STAKING_REQUIREMENT
-             : nettype == network_type::LOCALDEV ? SESH_STAKING_REQUIREMENT_LOCALDEV
-                                                 : SESH_STAKING_REQUIREMENT_TESTNET;
+        return nettype == network_type::MAINNET || nettype == network_type::DEVNET ||
+                               nettype == network_type::LOCALDEV
+                     ? SESH_STAKING_REQUIREMENT
+                     : SESH_STAKING_REQUIREMENT_TESTNET;
 
     return nettype == network_type::MAINNET ? OXEN_STAKING_REQUIREMENT
                                             : OXEN_STAKING_REQUIREMENT_TESTNET;
@@ -141,27 +118,26 @@ uint64_t get_default_staking_requirement(cryptonote::network_type nettype, uint6
         return static_cast<uint64_t>(result);
     }
 
-    uint64_t hardfork_height = 101250;
-    if (height < hardfork_height)
-        height = hardfork_height;
-
-    uint64_t height_adjusted = height - hardfork_height;
-    uint64_t base = 0, variable = 0;
-    std::fesetround(FE_TONEAREST);
-    if (is_hard_fork_at_least(nettype, hf::hf11_infinite_staking, height)) {
-        base = 15000 * oxen::COIN;
-        variable = (25007.0 * oxen::COIN) / oxen::exp2(height_adjusted / 129600.0);
-    } else {
-        base = 10000 * oxen::COIN;
-        variable = (35000.0 * oxen::COIN) / oxen::exp2(height_adjusted / 129600.0);
-    }
-
-    uint64_t result = base + variable;
-    return result;
+    // From the service node fork to HF13: 10,000 + 35,000 / 2^(h / 129,600) OXEN before HF11, and
+    // 15,000 + 25,007 / 2^(h / 129,600) OXEN from it, h being the height since the fork, with the
+    // division by oxen::div_exp2; except at the heights where the double arithmetic that originally
+    // computed it rounded differently (see double_rounding.h).
+    constexpr uint64_t hardfork_height = 101250;
+    height = std::max(height, hardfork_height);
+    const bool hf11 = is_hard_fork_at_least(nettype, hf::hf11_infinite_staking, height);
+    const uint64_t requirement =
+            (hf11 ? 15000 : 10000) * oxen::COIN +
+            oxen::div_exp2((hf11 ? 25007 : 35000) * oxen::COIN, height - hardfork_height, 129600);
+    return double_rounding::rounded_as_doubles(
+            requirement,
+            height,
+            double_rounding::STAKING_REQUIREMENT_ROUNDED_UP,
+            double_rounding::STAKING_REQUIREMENT_ROUNDED_DOWN);
 }
 
 uint64_t portions_to_amount(uint64_t portions, uint64_t staking_requirement) {
-    return mul128_div64(staking_requirement, portions, cryptonote::old::STAKING_PORTIONS);
+    return (oxen::uint128{staking_requirement} * portions / cryptonote::old::STAKING_PORTIONS)
+            .to_u64();
 }
 
 bool check_service_node_portions(
@@ -342,30 +318,6 @@ uint64_t get_min_node_contribution(
 
     const size_t num_contributions_remaining_avail = max_contributors - num_contributions;
     return needed / num_contributions_remaining_avail;
-}
-
-uint64_t get_min_node_contribution_in_portions(
-        hf version,
-        uint64_t staking_requirement,
-        uint64_t total_reserved,
-        size_t num_contributions) {
-    uint64_t atomic_amount = get_min_node_contribution(
-            version, staking_requirement, total_reserved, num_contributions);
-    uint64_t result = (atomic_amount == UINT64_MAX)
-                            ? UINT64_MAX
-                            : (get_portions_to_make_amount(staking_requirement, atomic_amount));
-    return result;
-}
-
-uint64_t get_portions_to_make_amount(
-        uint64_t staking_requirement, uint64_t amount, uint64_t max_portions) {
-    uint64_t lo, hi, resulthi, resultlo;
-    lo = mul128(amount, max_portions, &hi);
-    if (lo > UINT64_MAX - (staking_requirement - 1))
-        hi++;
-    lo += staking_requirement - 1;
-    div128_64(hi, lo, staking_requirement, &resulthi, &resultlo);
-    return resultlo;
 }
 
 std::optional<double> parse_fee_percent(std::string_view fee) {

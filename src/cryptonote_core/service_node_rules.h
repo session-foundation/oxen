@@ -5,6 +5,7 @@
 #include "cryptonote_basic/cryptonote_basic.h"
 #include "cryptonote_basic/hardfork.h"
 #include "cryptonote_config.h"
+#include "network_config/mainnet.h"
 #include "oxen_economy.h"
 #include "service_node_voting.h"
 
@@ -35,17 +36,17 @@ inline constexpr size_t PULSE_QUORUM_MAX_VALIDATORS = PULSE_QUORUM_MAX_SIZE - 1;
 inline constexpr size_t PULSE_MIN_ACTIVE_NODES(
         cryptonote::hf hf, size_t netconf_pulse_network_minimum) {
     return std::max<size_t>(
-            hf < cryptonote::hf::hf23_larger_pulse ? 12 : 8, netconf_pulse_network_minimum);
+            hf >= cryptonote::hf::hf23_fold ? 8 : 12, netconf_pulse_network_minimum);
 }
 
 // Before HF23, pulse quorums always use 11 validators (for a quorum size of 12, including the block
-// proposer).  Starting at HF23, pulse quorum sizes typically use 20 validators (total size 21), but
+// proposer).  Starting at HF23, pulse quorum sizes typically use 24 validators (total size 25), but
 // can drop as low as 7 validators if there aren't enough active nodes on the network (which happens
 // sometimes on the much smaller testnet/devnet).
 inline constexpr size_t PULSE_QUORUM_NUM_VALIDATORS(cryptonote::hf hf, size_t active_nodes) {
-    if (hf < cryptonote::hf::hf23_larger_pulse)
-        return 11;
-    return std::max<size_t>(7, std::min(active_nodes - 1, PULSE_QUORUM_MAX_SIZE - 1));
+    if (hf >= cryptonote::hf::hf23_fold)
+        return std::max<size_t>(7, std::min(active_nodes - 1, PULSE_QUORUM_MAX_SIZE - 1));
+    return 11;
 }
 inline constexpr size_t PULSE_QUORUM_SIZE(cryptonote::hf hf, int active_nodes) {
     return PULSE_QUORUM_NUM_VALIDATORS(hf, active_nodes) + 1 /*Leader*/;
@@ -57,10 +58,10 @@ inline constexpr size_t PULSE_QUORUM_SIZE(cryptonote::hf hf, int active_nodes) {
 // could ignore the block producer's block and substitute their own).
 inline constexpr size_t PULSE_BLOCK_REQUIRED_SIGNATURES(cryptonote::hf hf, size_t num_validators) {
     assert(num_validators <= PULSE_QUORUM_MAX_VALIDATORS);
-    if (hf < cryptonote::hf::hf23_larger_pulse)
-        return 7;
-    // Round up:
-    return (num_validators * 2 + 2) / 3;
+    if (hf >= cryptonote::hf::hf23_fold)
+        // 2/3, rounded up:
+        return (num_validators * 2 + 2) / 3;
+    return 7;
 }
 
 // Returns the bitmask for a pulse validator quorum of `num_validators` validators.  (In other
@@ -69,28 +70,60 @@ inline constexpr pulse::bitset_t pulse_validator_bit_mask(size_t num_validators)
     return (pulse::bitset_t{1} << num_validators) - 1;
 }
 
+// Whether OxenMQ is given the service nodes' X25519 keys (those derived from their registration
+// keys, see snpk_to_xpk) at hard fork `hf`.  On mainnet not before HF21: until then a node's
+// primary key could differ from the Ed25519 key it broadcast, so a key derived from the primary key
+// could be the wrong one.  Every other network has them at every hard fork: none of their nodes
+// ever had split keys, and testnet, stagenet and devnet can be rebooted, starting again from an
+// early hard fork with unified keys, where service nodes must be reachable over quorumnet before
+// HF21.
+constexpr bool sn_keys_for_oxenmq(cryptonote::network_type nettype, cryptonote::hf hf) {
+    return nettype != cryptonote::network_type::MAINNET ||
+           hf >= cryptonote::feature::SN_PK_IS_ED25519;
+}
+
 // Service node decommissioning: as service nodes stay up they earn "credits" (measured in blocks)
-// towards a future outage.  A new service node starts out with INITIAL_CREDIT, and then builds up 1
-// block every CREDIT_TIME worth of blocks as long as the service node remains active up to a
-// maximum of DECOMMISSION_MAX_CREDIT.
+// towards a future outage.  A new service node starts out with DECOMMISSION_INITIAL_CREDIT, and
+// then earns DECOMMISSION_CREDIT_PER_DAY for each day it remains active, up to a maximum of
+// DECOMMISSION_MAX_CREDIT.
 //
 // If a service node stops sending uptime proofs, a quorum will consider whether the service node
-// has built up enough credits (at least MINIMUM): if so, instead of submitting a deregistration,
-// it instead submits a decommission.  This removes the service node from the list of active
-// service nodes both for rewards and for any active network duties.  If the service node comes
-// back online (i.e. starts sending the required performance proofs again) before the credits run
-// out then a quorum will reinstate the service node using a recommission transaction, which adds
-// the service node back to the bottom of the service node reward list, and resets its accumulated
-// credits to RECOMMISSION_CREDIT (see below).  If it does not come back online within the
-// required number of blocks (i.e. the accumulated credit at the point of decommissioning) then a
-// quorum will send a permanent deregistration transaction to the network, starting a 30-day
+// has built up enough credits (at least DECOMMISSION_MINIMUM): if so, instead of submitting a
+// deregistration, it instead submits a decommission.  This removes the service node from the list
+// of active service nodes both for rewards and for any active network duties.  If the service node
+// comes back online (i.e. starts sending the required performance proofs again) before the credits
+// run out then a quorum will reinstate the service node using a recommission transaction, which
+// adds the service node back to the bottom of the service node reward list, and resets its
+// accumulated credits to RECOMMISSION_CREDIT (see below).  If it does not come back online within
+// the required number of blocks (i.e. the accumulated credit at the point of decommissioning) then
+// a quorum will send a permanent deregistration transaction to the network, starting a 30-day
 // deregistration count down.  (Note that it is possible for a server to slightly exceed its
 // decommission time: the first quorum test after the credit expires determines whether the server
 // gets recommissioned or decommissioned).
-inline constexpr auto DECOMMISSION_CREDIT_PER_DAY = 24 * 60min / 30;  // 24h credit per 30 days
-inline constexpr auto DECOMMISSION_INITIAL_CREDIT = 2h;
-inline constexpr auto DECOMMISSION_MAX_CREDIT = 48h;
-inline constexpr auto DECOMMISSION_MINIMUM = 2h;
+//
+// These times are in terms of mainnet's 2-minute block time: they are turned into blocks at that
+// block time, and every network uses those same block counts, so on a network with a different
+// block time the actual durations scale with its block time.
+inline constexpr auto DECOMMISSION_INITIAL_CREDIT_TIME = 2h;
+inline constexpr auto DECOMMISSION_MINIMUM_TIME = 2h;
+inline constexpr auto DECOMMISSION_MAX_CREDIT_TIME = 48h;
+inline constexpr auto DECOMMISSION_CREDIT_PER_DAY_TIME = 24 * 60min / 30;  // 24h credit per 30 days
+
+inline constexpr int64_t DECOMMISSION_INITIAL_CREDIT =
+        cryptonote::config::mainnet::config.BLOCKS_IN(DECOMMISSION_INITIAL_CREDIT_TIME);
+inline constexpr int64_t DECOMMISSION_MINIMUM =
+        cryptonote::config::mainnet::config.BLOCKS_IN(DECOMMISSION_MINIMUM_TIME);
+inline constexpr int64_t DECOMMISSION_MAX_CREDIT =
+        cryptonote::config::mainnet::config.BLOCKS_IN(DECOMMISSION_MAX_CREDIT_TIME);
+inline constexpr int64_t DECOMMISSION_CREDIT_PER_DAY =
+        cryptonote::config::mainnet::config.BLOCKS_IN(DECOMMISSION_CREDIT_PER_DAY_TIME);
+
+// The decommission credit a node earns by being up for `blocks_up` blocks:
+// DECOMMISSION_CREDIT_PER_DAY blocks of credit for each day's worth of mainnet blocks.
+constexpr int64_t decommission_credit_earned(int64_t blocks_up) {
+    return blocks_up * DECOMMISSION_CREDIT_PER_DAY /
+           cryptonote::config::mainnet::config.BLOCKS_PER_DAY();
+}
 
 static_assert(
         DECOMMISSION_INITIAL_CREDIT <= DECOMMISSION_MAX_CREDIT,
@@ -225,9 +258,9 @@ inline constexpr size_t STEALING_SWARM_UPPER_PERCENTILE = 75;
 inline constexpr uint64_t VOTE_OR_TX_VERIFY_HEIGHT_BUFFER = 5;
 
 // The minimum versions that we accept for local oxend pings from our *own* companion services:
-inline constexpr std::array<uint16_t, 3> MIN_STORAGE_SERVER_VERSION{{2, 12, 0}};
-inline constexpr std::array<uint16_t, 3> MIN_LOKINET_VERSION{{0, 9, 14}};
-inline constexpr std::array<uint16_t, 3> MIN_SESSION_ROUTER_VERSION{{1, 1, 0}};
+inline constexpr std::array<uint16_t, 3> MIN_STORAGE_SERVER_VERSION{{2, 13, 0}};
+inline constexpr std::array<uint16_t, 3> MIN_LOKINET_VERSION{{0, 9, 16}};
+inline constexpr std::array<uint16_t, 3> MIN_SESSION_ROUTER_VERSION{{1, 1, 1}};
 
 // The minimum accepted version number, broadcasted by Service Nodes via uptime proofs for each
 // hardfork
@@ -244,13 +277,19 @@ inline constexpr std::array MIN_UPTIME_PROOF_VERSIONS_MAINNET = {
                 {cryptonote::hf::hf22_eth_fixup, 0}, {11, 4, 0}, {0, 9, 13}, {2, 10, 0}, {0, 0, 0}},
         proof_version{
                 {cryptonote::hf::hf22_eth_fixup, 1}, {11, 5, 0}, {0, 9, 14}, {2, 11, 0}, {0, 0, 0}},
+        proof_version{
+                {cryptonote::hf::hf23_fold, 0}, {12, 0, 0}, {0, 9, 16}, {2, 13, 0}, {1, 1, 1}},
 };
 inline constexpr std::array MIN_UPTIME_PROOF_VERSIONS_STAGENET = {
         proof_version{{cryptonote::hf::hf21_eth, 0}, {11, 0, 7}, {0, 9, 13}, {2, 10, 0}, {0, 0, 0}},
+        proof_version{
+                {cryptonote::hf::hf23_fold, 0}, {12, 0, 0}, {0, 9, 16}, {2, 13, 0}, {1, 1, 1}},
 };
 inline constexpr std::array MIN_UPTIME_PROOF_VERSIONS_TESTNET = {
         proof_version{
                 {cryptonote::hf::hf22_eth_fixup, 0}, {11, 6, 0}, {0, 0, 0}, {2, 11, 1}, {1, 0, 0}},
+        proof_version{
+                {cryptonote::hf::hf23_fold, 0}, {12, 0, 0}, {0, 9, 16}, {2, 13, 0}, {1, 1, 1}},
 };
 
 inline constexpr std::span<const proof_version> MIN_UPTIME_PROOF_VERSIONS(
@@ -273,10 +312,10 @@ constexpr size_t min_votes_for_quorum_type(quorum_type q) {
 };
 
 constexpr quorum_type max_quorum_type_for_hf(cryptonote::hf version) {
-    return version <= cryptonote::hf::hf12_checkpointing ? quorum_type::obligations
-         : version < cryptonote::hf::hf14_blink          ? quorum_type::checkpointing
-         : version < cryptonote::hf::hf16_pulse          ? quorum_type::blink
-                                                         : quorum_type::pulse;
+    return version >= cryptonote::hf::hf16_pulse        ? quorum_type::pulse
+         : version >= cryptonote::hf::hf14_blink        ? quorum_type::blink
+         : version > cryptonote::hf::hf12_checkpointing ? quorum_type::checkpointing
+                                                        : quorum_type::obligations;
 }
 
 // The number of blocks a stake lasts for, for pre-HF11 infinite staking when stakes were fixed
@@ -305,11 +344,6 @@ static_assert(
 // return: UINT64_MAX if (num_contributions > the max number of contributions), otherwise the amount
 // in oxen atomic units
 uint64_t get_min_node_contribution(
-        cryptonote::hf version,
-        uint64_t staking_requirement,
-        uint64_t total_reserved,
-        size_t num_contributions);
-uint64_t get_min_node_contribution_in_portions(
         cryptonote::hf version,
         uint64_t staking_requirement,
         uint64_t total_reserved,
@@ -348,12 +382,6 @@ bool check_service_node_stakes(
         const std::vector<uint64_t>& stakes);
 
 crypto::hash generate_request_stake_unlock_hash(uint32_t nonce);
-
-// Returns lowest x such that (staking_requirement * x/STAKING_PORTIONS) >= amount
-uint64_t get_portions_to_make_amount(
-        uint64_t staking_requirement,
-        uint64_t amount,
-        uint64_t max_portions = cryptonote::old::STAKING_PORTIONS);
 
 std::optional<double> parse_fee_percent(std::string_view fee);
 

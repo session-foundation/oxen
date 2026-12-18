@@ -53,7 +53,6 @@ target_link_libraries(core_tests
     device
     wallet
     Boost::program_options
-    sqlitedb
     logging
     extra)
 set_property(TARGET core_tests

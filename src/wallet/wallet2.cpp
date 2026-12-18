@@ -60,9 +60,10 @@
 #include "common/rules.h"
 #include "common/string_util.h"
 #include "common/threadpool.h"
+#include "common/uint128.h"
+#include "common/uint128_format.h"
 #include "common/util.h"
 #include "crypto/crypto.h"
-#include "crypto/int-util.h"
 #include "cryptonote_basic/cryptonote_basic_impl.h"
 #include "cryptonote_basic/cryptonote_format_utils.h"
 #include "cryptonote_basic/hardfork.h"
@@ -102,6 +103,39 @@ using namespace crypto;
 using namespace cryptonote;
 
 namespace tools {
+
+uint64_t sn_rpc_amount(const nlohmann::json& amount) {
+    if (amount.is_number_unsigned())
+        return amount.get<uint64_t>();
+    std::optional<oxen::uint128> v;
+    if (amount.is_string())
+        v = oxen::from_quantity(amount.get<std::string_view>());
+    if (!v)
+        throw std::runtime_error{
+                "Invalid service node amount from the daemon: {}"_format(amount.dump())};
+    if (v->hi())
+        throw std::runtime_error{
+                "Service node amount {} from the daemon is too large for this wallet, which "
+                "handles only OXEN-era stakes"_format(*v)};
+    return v->lo();
+}
+
+const nlohmann::json& sn_locked_contributions(const nlohmann::json& contributor) {
+    static const auto none = nlohmann::json::array();
+    auto it = contributor.find("locked_contributions");
+    return it == contributor.end() ? none : *it;
+}
+
+size_t sn_existing_contributions(const nlohmann::json& contributors) {
+    size_t count = 0;
+    for (const auto& contributor : contributors) {
+        count += sn_locked_contributions(contributor).size();
+        if (auto it = contributor.find("reserved");
+            it != contributor.end() && sn_rpc_amount(*it) > sn_rpc_amount(contributor.at("amount")))
+            count++;
+    }
+    return count;
+}
 
 namespace {
     static auto logcat = log::Cat("wallet.wallet2");
@@ -960,73 +994,70 @@ namespace {
         return idx + extra;
     }
 
-    bool get_pruned_tx(
-            const nlohmann::json& entry, cryptonote::transaction& tx, crypto::hash& tx_hash) {
-        std::string bd;
-
-        // easy case if we have the whole tx
-        if (auto hex_it = entry.find("as_hex");
-            hex_it != entry.end() || (entry.contains("prunable") && entry.contains("pruned"))) {
-            std::string hex_blob;
-            if (hex_it != entry.end())
-                hex_blob = hex_it->get<std::string>();
-            else
-                hex_blob =
-                        entry["pruned"].get<std::string>() + entry["prunable"].get<std::string>();
-
-            if (!oxenc::is_hex(hex_blob)) {
-                log::error(logcat, "Invalid tx data");
-                return false;
-            }
-            bd = oxenc::from_hex(hex_blob);
-            if (!cryptonote::parse_and_validate_tx_from_blob(bd, tx)) {
-                log::error(logcat, "Invalid tx data");
-                return false;
-            }
-            tx_hash = cryptonote::get_transaction_hash(tx);
-            // if the hash was given, check it matches
-            auto tx_hash = entry.value("tx_hash", ""sv);
-            if (!(tx_hash.empty() || tools::hex_guts(tx_hash) == tx_hash)) {
-                log::error(logcat, "Response claims a different hash than the data yields");
-                return false;
-            }
-            return true;
-        }
-        // case of a pruned tx with its prunable data hash
-        if (entry.contains("pruned") && entry.contains("prunable_hash")) {
-            crypto::hash ph;
-            if (!tools::try_load_from_hex_guts(
-                        entry["prunable_hash"].get<std::string_view>(), ph)) {
-                log::error(logcat, "Failed to parse prunable hash");
-                return false;
-            }
-            if (!oxenc::is_hex(entry["pruned"].get<std::string_view>())) {
-                log::error(logcat, "Invalid pruned tx entry");
-                return false;
-            }
-            bd = oxenc::from_hex(entry["pruned"].get<std::string_view>());
-            if (!parse_and_validate_tx_base_from_blob(bd, tx)) {
-                log::error(logcat, "Invalid base tx data");
-                return false;
-            }
-            // only v2 txes can calculate their txid after pruned
-            if (bd[0] > 1) {
-                tx_hash = cryptonote::get_pruned_transaction_hash(tx, ph);
-            } else {
-                // for v1, we trust the dameon
-                if (!tools::try_load_from_hex_guts(
-                            entry["tx_hash"].get<std::string_view>(), tx_hash)) {
-                    log::error(logcat, "Failed to parse tx hash");
-                    return false;
-                }
-            }
-            return true;
-        }
-        return false;
-    }
-
     //-----------------------------------------------------------------
 }  // namespace
+
+bool get_pruned_tx(
+        const nlohmann::json& entry, cryptonote::transaction& tx, crypto::hash& tx_hash) {
+    std::string bd;
+
+    // easy case if we have the whole tx
+    if (auto hex_it = entry.find("as_hex");
+        hex_it != entry.end() || (entry.contains("prunable") && entry.contains("pruned"))) {
+        std::string hex_blob;
+        if (hex_it != entry.end())
+            hex_blob = hex_it->get<std::string>();
+        else
+            hex_blob = entry["pruned"].get<std::string>() + entry["prunable"].get<std::string>();
+
+        if (!oxenc::is_hex(hex_blob)) {
+            log::error(logcat, "Invalid tx data");
+            return false;
+        }
+        bd = oxenc::from_hex(hex_blob);
+        if (!cryptonote::parse_and_validate_tx_from_blob(bd, tx)) {
+            log::error(logcat, "Invalid tx data");
+            return false;
+        }
+        tx_hash = cryptonote::get_transaction_hash(tx);
+        // if the hash was given, check it matches
+        auto claimed_hash = entry.value("tx_hash", ""sv);
+        if (!(claimed_hash.empty() || tools::hex_guts(tx_hash) == claimed_hash)) {
+            log::error(logcat, "Response claims a different hash than the data yields");
+            return false;
+        }
+        return true;
+    }
+    // case of a pruned tx with its prunable data hash
+    if (entry.contains("pruned") && entry.contains("prunable_hash")) {
+        crypto::hash ph;
+        if (!tools::try_load_from_hex_guts(entry["prunable_hash"].get<std::string_view>(), ph)) {
+            log::error(logcat, "Failed to parse prunable hash");
+            return false;
+        }
+        if (!oxenc::is_hex(entry["pruned"].get<std::string_view>())) {
+            log::error(logcat, "Invalid pruned tx entry");
+            return false;
+        }
+        bd = oxenc::from_hex(entry["pruned"].get<std::string_view>());
+        if (!parse_and_validate_tx_base_from_blob(bd, tx)) {
+            log::error(logcat, "Invalid base tx data");
+            return false;
+        }
+        // only v2 txes can calculate their txid after pruned
+        if (bd[0] > 1) {
+            tx_hash = cryptonote::get_pruned_transaction_hash(tx, ph);
+        } else {
+            // for v1, we trust the dameon
+            if (!tools::try_load_from_hex_guts(entry["tx_hash"].get<std::string_view>(), tx_hash)) {
+                log::error(logcat, "Failed to parse tx hash");
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
 
 const char* wallet2::ERR_MSG_NETWORK_VERSION_QUERY_FAILED =
         tr("Could not query the current network version, try later");
@@ -6260,7 +6291,7 @@ bool wallet2::is_transfer_unlocked(
                 if (primary_address != contributor.at("address").get<std::string_view>())
                     continue;
 
-                for (auto const& contribution : contributor.at("locked_contributions")) {
+                for (auto const& contribution : sn_locked_contributions(contributor)) {
                     auto input_ki = contribution.at("key_image").get<std::string_view>();
                     crypto::key_image check_image;
                     if (!tools::try_load_from_hex_guts(input_ki, check_image)) {
@@ -7414,22 +7445,15 @@ wallet2::stake_result wallet2::check_stake_allowed(
     }
 
     const auto& snode_info = response.front();
-    const auto staking_req = snode_info.at("staking_requirement").get<uint64_t>();
-    const auto total_res = snode_info.value<uint64_t>(
-            "total_reserved", snode_info.at("total_contributed").get<uint64_t>());
+    const auto staking_req = sn_rpc_amount(snode_info.at("staking_requirement"));
+    const auto total_res = sn_rpc_amount(
+            snode_info.contains("total_reserved") ? snode_info.at("total_reserved")
+                                                  : snode_info.at("total_contributed"));
     if (amount == 0)
         amount = staking_req * fraction;
 
-    size_t total_existing_contributions = 0;  // Count both contributions and reserved spots
     const auto& contributors = snode_info.at("contributors");
-    for (auto const& contributor : contributors) {
-        total_existing_contributions +=
-                contributor.at("locked_contributions").size();  // contribution
-        if (auto it = contributor.find("reserved");
-            it != contributor.end() &&
-            it->get<uint64_t>() > contributor.at("amount").get<uint64_t>())
-            total_existing_contributions++;  // reserved contributor spot
-    }
+    const size_t total_existing_contributions = sn_existing_contributions(contributors);
 
     uint64_t max_contrib_total = staking_req - total_res;
 
@@ -7444,12 +7468,11 @@ wallet2::stake_result wallet2::check_stake_allowed(
             continue;
 
         if (info.address == addr_info.address) {
-            const auto amount = contributor.at("amount").get<uint64_t>();
+            const auto amount = sn_rpc_amount(contributor.at("amount"));
 
             uint64_t reserved_amount_not_contributed_yet = 0;
             if (auto it = contributor.find("reserved"); it != contributor.end())
-                reserved_amount_not_contributed_yet =
-                        it->get<uint64_t>() - contributor.at("amount").get<uint64_t>();
+                reserved_amount_not_contributed_yet = sn_rpc_amount(*it) - amount;
             max_contrib_total += reserved_amount_not_contributed_yet;
             is_preexisting_contributor = true;
 
@@ -7636,7 +7659,7 @@ wallet2::register_service_node_result wallet2::create_register_service_node_tx(
         if (local_args.size() < 6)
             return {register_service_node_result_status::insufficient_num_args,
                     std::string{tr("\nPrepare this command in the daemon with the "
-                                   "prepare_registration command")} +
+                                   "get_service_node_registration_cmd RPC")} +
                             tr("\nThis command must be run from the daemon that will be acting as "
                                "a service node")};
     }
@@ -7692,26 +7715,17 @@ wallet2::register_service_node_result wallet2::create_register_service_node_tx(
     size_t const signature_index = local_args.size() - 1;
     const std::string& service_node_key_as_str = local_args[pubkey_index];
 
-    uint64_t hf_or_expiration;
-    if (!tools::parse_int<uint64_t>(local_args[hf_index], hf_or_expiration))
+    uint64_t registration_hf;
+    if (!tools::parse_int<uint64_t>(local_args[hf_index], registration_hf))
         return {register_service_node_result_status::registration_timestamp_parse_fail,
-                tr("Failed to parse registration hf and/or timestamp") + " '"s +
-                        local_args[hf_index] + "'"};
+                tr("Failed to parse registration hard fork") + " '"s + local_args[hf_index] + "'"};
+
+    if (registration.hf != registration_hf)
+        return {register_service_node_result_status::registration_timestamp_expired,
+                tr("The registration has the wrong hard fork: ") + std::to_string(registration_hf) +
+                        " != " + std::to_string(registration.hf)};
 
     auto now = std::chrono::system_clock::now();
-    if (registration.uses_portions) {
-        if (static_cast<time_t>(hf_or_expiration) <=
-            std::chrono::system_clock::to_time_t(now + 10min))
-            return {register_service_node_result_status::registration_timestamp_expired,
-                    tr("The registration timestamp has expired.")};
-        registration.hf = hf_or_expiration;
-    } else {
-        if (registration.hf != hf_or_expiration)
-            return {register_service_node_result_status::registration_timestamp_expired,
-                    tr("The registration has the wrong hard fork: ") +
-                            std::to_string(hf_or_expiration) +
-                            " != " + std::to_string(registration.hf)};
-    }
 
     if (!tools::try_load_from_hex_guts(local_args[pubkey_index], registration.service_node_pubkey))
         return {register_service_node_result_status::service_node_key_parse_fail,
@@ -7755,24 +7769,7 @@ wallet2::register_service_node_result wallet2::create_register_service_node_tx(
     //
     // Create Register Transaction
     //
-    uint64_t amount_payable_by_operator = 0;
-    if (!registration.uses_portions) {
-        amount_payable_by_operator = registration.reserved.at(0).second;
-    } else {
-        // TODO: all of this can be deleted after HF19 because it won't be used anymore
-        const uint64_t DUST = oxen::MAX_CONTRIBUTORS_V1;
-        uint64_t amount_left = staking_requirement;
-        for (size_t i = 0; i < registration.reserved.size(); i++) {
-            uint64_t amount = service_nodes::portions_to_amount(
-                    staking_requirement, registration.reserved[i].second);
-            if (i == 0)
-                amount_payable_by_operator += amount;
-            amount_left -= amount;
-        }
-
-        if (amount_left <= DUST)
-            amount_payable_by_operator += amount_left;
-    }
+    const uint64_t amount_payable_by_operator = registration.reserved.at(0).second;
 
     std::vector<cryptonote::tx_destination_entry> dsts;
     cryptonote::tx_destination_entry de;
@@ -7848,7 +7845,7 @@ wallet2::request_stake_unlock_result wallet2::can_request_stake_unlock(
                 continue;
 
             found = true;
-            contributions = contributor["locked_contributions"];
+            contributions = sn_locked_contributions(contributor);
             break;
         }
 
@@ -7893,10 +7890,12 @@ wallet2::request_stake_unlock_result wallet2::can_request_stake_unlock(
                 return result;
             }
 
-            uint64_t small_contributor_amount_threshold = mul128_div64(
-                    service_nodes::get_default_staking_requirement(nettype(), curr_height),
-                    service_nodes::SMALL_CONTRIBUTOR_THRESHOLD::num,
-                    service_nodes::SMALL_CONTRIBUTOR_THRESHOLD::den);
+            uint64_t small_contributor_amount_threshold =
+                    (oxen::uint128{service_nodes::get_default_staking_requirement(
+                             nettype(), curr_height)} *
+                     service_nodes::SMALL_CONTRIBUTOR_THRESHOLD::num /
+                     service_nodes::SMALL_CONTRIBUTOR_THRESHOLD::den)
+                            .to_u64();
             uint64_t small_contributor_unlock_blocks =
                     netconf.BLOCKS_IN(service_nodes::SMALL_CONTRIBUTOR_UNLOCK_TIMER);
             if (contribution["amount"] < small_contributor_amount_threshold &&
@@ -12511,18 +12510,16 @@ void wallet2::refresh_batching_cache() {
 
     batching_records_cache.clear();
     for (const auto& it : res["balances"]) {
+        // Only an OXEN address's entry has an `amount` (its batch balance); an ETH address's has
+        // `amounts` by token, which a wallet has no use for.
         nlohmann::json::const_iterator address = it.find("address");
         nlohmann::json::const_iterator amount = it.find("amount");
-        if (address == it.end() || amount == it.end()) {
-            assert(address != it.end());
-            assert(amount != it.end());
-        } else {
-            assert(address->is_string());
-            assert(amount->is_number_unsigned());
-            const auto& address_str = address->get_ref<const std::string&>();
-            assert(batching_records_cache.count(address_str) == 0);
-            batching_records_cache[address_str] = amount->get<uint64_t>();
-        }
+        if (address == it.end() || amount == it.end() || !address->is_string() ||
+            !amount->is_number_unsigned())
+            continue;
+        const auto& address_str = address->get_ref<const std::string&>();
+        assert(batching_records_cache.count(address_str) == 0);
+        batching_records_cache[address_str] = amount->get<uint64_t>();
     }
 }
 

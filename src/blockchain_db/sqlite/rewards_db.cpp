@@ -29,6 +29,7 @@
 
 #include <SQLiteCpp/Savepoint.h>
 #include <blockchain_db/history.h>
+#include <blockchain_db/sqlite/blockchain_sqlite.h>
 #include <common/formattable.h>
 #include <common/guts.h>
 #include <cryptonote_basic/hardfork.h>
@@ -41,14 +42,19 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <type_traits>
 #include <variant>
 
+#include "common/uint128_format.h"
 #include "crypto/int-util.h"
 #include "cryptonote_basic/cryptonote_basic.h"
+#include "oxen_economy.h"
+#include "reward_weights.h"
 #include "snapshots.h"
 
 namespace {
@@ -144,9 +150,76 @@ static std::span<const unsigned char> address_bytes(const rewards_address& a) {
             [](const auto& addr) -> std::span<const unsigned char> { return span_guts(addr); }, a);
 }
 
+// A lifetime value as the signed 64-bit integer that reward_money uses, which every SESH amount
+// fits in.
+static int64_t as_db_int(const oxen::uint128& v) {
+    if (v.hi() != 0 || v.lo() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        throw std::logic_error{
+                "Internal error: rewards value {} doesn't fit in a signed 64-bit integer"_format(
+                        v)};
+    return static_cast<int64_t>(v.lo());
+}
+
+// A value of a version 1 table (whose amounts are integers) as a lifetime value; those never hold
+// a negative one.
+static oxen::uint128 from_v1_int(int64_t v, std::string_view table, std::string_view column) {
+    if (v < 0)
+        throw std::runtime_error{
+                "Unable to convert the rewards tables: {}.{} holds a negative value ({})"_format(
+                        table, column, v)};
+    return static_cast<uint64_t>(v);
+}
+
+// A stored amount (see oxen::to_be_minimal) from `column` of `table`.
+static oxen::uint128 stored_amount(
+        std::span<const std::byte> blob, std::string_view table, std::string_view column) {
+    if (auto v = oxen::from_be_minimal(blob))
+        return *v;
+    throw std::runtime_error{"Invalid stored amount in {}.{}: a {}-byte blob{}"_format(
+            table, column, blob.size(), blob.size() <= 16 ? " with a leading zero byte" : "")};
+}
+
+// The id of `addr` in the addresses table, which gets it if it hasn't one yet.  (Ids are only ever
+// added: one left behind by a rewind is harmless.)
+template <typename Byte, size_t N>
+static int64_t address_id(Connection& conn, std::span<const Byte, N> addr) {
+    if (auto id = conn.prepared_maybe_get<int64_t>(
+                "SELECT id FROM addresses WHERE address = ?", addr))
+        return *id;
+    return conn.prepared_get<int64_t>(
+            "INSERT INTO addresses (address) VALUES (?) RETURNING id", addr);
+}
+
+// `amount` (the `what` of `addr` in `currency`), which can't be negative, as a lifetime value: a
+// negative one (only possible through a bug elsewhere) is logged and counts as 0.
+static oxen::uint128 nonnegative_amount(
+        int64_t amount,
+        std::string_view what,
+        const rewards_address& addr,
+        uint32_t currency,
+        network_type nettype) {
+    if (amount >= 0)
+        return static_cast<uint64_t>(amount);
+    log::error(
+            logcat,
+            "Internal error: {} of {} in currency {} is negative ({}); counting it as 0",
+            what,
+            log_addr{addr, nettype},
+            currency,
+            amount);
+    return 0;
+}
+
+// The version of the rewards tables, as the rewards_schema_version property holds it.  The tables
+// from before it was recorded (with an `amount` column, and integer amounts) are version 1.
+constexpr int REWARDS_SCHEMA_VERSION = 2;
+
 static void upgrade_legacy_tables(Connection& conn, const network_type& nettype);
+static void create_v1_schema(Connection& conn);
 static void migrate_legacy_tables(Connection& conn);
-static void create_schema(Connection& conn);
+static std::optional<int> get_schema_version(Connection& conn);
+static void migrate_v1_tables(Connection& conn, network_type nettype);
+static void create_schema(Connection& conn, network_type nettype);
 
 RewardsDB::RewardsDB(network_type nettype, session::sqlite::Database& db) :
         db{db}, nettype{nettype} {
@@ -155,12 +228,20 @@ RewardsDB::RewardsDB(network_type nettype, session::sqlite::Database& db) :
     auto conn = db.conn();
     SQLite::Transaction tx{conn.sql, SQLite::TransactionBehavior::IMMEDIATE};
     conn.sql.exec(CREATE_PROPERTIES);
-    const bool legacy = conn.table_exists("batched_payments_accrued");
-    if (legacy)
+    // Each older layout is brought up to the next: the legacy tables to version 1, and version 1 to
+    // the current one.
+    if (conn.table_exists("batched_payments_accrued")) {
         upgrade_legacy_tables(conn, this->nettype);
-    create_schema(conn);
-    if (legacy)
+        create_v1_schema(conn);
         migrate_legacy_tables(conn);
+    }
+    if (auto version = get_schema_version(conn); version > REWARDS_SCHEMA_VERSION)
+        throw std::runtime_error{
+                "The rewards tables are of a newer version ({}) than this version of oxend "
+                "supports ({})"_format(*version, REWARDS_SCHEMA_VERSION)};
+    else if (!version && conn.table_exists("rewards_snapshots"))
+        migrate_v1_tables(conn, this->nettype);
+    create_schema(conn, this->nettype);
 
     auto newest = conn.prepared_get<std::optional<int64_t>>(
             "SELECT MAX(height) FROM rewards_snapshot_heights");
@@ -170,17 +251,94 @@ RewardsDB::RewardsDB(network_type nettype, session::sqlite::Database& db) :
     log::info(
             globallogcat,
             "Rewards of {} addresses ({} delayed payments pending) loaded @ height: {}",
-            history.snapshot_rows(height).size(),
+            lifetime.snapshot_rows(height).size() + oxen.snapshot_rows(height).size(),
             delayed.size(),
             height);
 }
 
-// Used in queries.  NOTE: does not include `height`!
+// The current tables.  Amounts are minimal-length big-endian blobs (see oxen::to_be_minimal); the
+// addresses of the lifetime rows and delayed payments are ids in `addresses`, which are local to
+// this database.
+constexpr auto CREATE_REWARDS_TABLES = R"(
+CREATE TABLE IF NOT EXISTS currencies (
+  id      INTEGER PRIMARY KEY,  -- 0 = SESH, 1 = FOLD, any others from 2
+  address BLOB NOT NULL UNIQUE, -- The token's address
+  height  INTEGER NOT NULL      -- The height it was added at; 0 for SESH and FOLD
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS addresses (
+  id      INTEGER PRIMARY KEY,
+  address BLOB NOT NULL UNIQUE
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS rewards_snapshot_heights (
+  height INTEGER PRIMARY KEY
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS rewards_snapshots (
+  height                     INTEGER NOT NULL REFERENCES rewards_snapshot_heights(height) ON DELETE CASCADE,
+  address                    INTEGER NOT NULL REFERENCES addresses(id) ON DELETE RESTRICT,
+  currency                   INTEGER NOT NULL REFERENCES currencies(id) ON DELETE RESTRICT,
+  lifetime_locked_stakes     BLOB NOT NULL,
+  lifetime_unlocked_stakes   BLOB NOT NULL,
+  lifetime_liquidated_stakes BLOB NOT NULL,
+  lifetime_rewards           BLOB NOT NULL, -- Not including unlocked stakes
+  PRIMARY KEY (height, address, currency)
+) STRICT, WITHOUT ROWID;
+
+-- The batch balances of OXEN addresses (before HF21)
+CREATE TABLE IF NOT EXISTS rewards_snapshots_oxen (
+  height        INTEGER NOT NULL REFERENCES rewards_snapshot_heights(height) ON DELETE CASCADE,
+  address       BLOB NOT NULL,
+  amount        INTEGER NOT NULL, -- Milli-atomic OXEN
+  payout_offset INTEGER,
+  PRIMARY KEY (height, address)
+) STRICT, WITHOUT ROWID;
+
+-- Each currency's carry: the part of its rewards that the reward split hasn't paid out yet.  Only a
+-- nonzero carry has a row.
+CREATE TABLE IF NOT EXISTS rewards_carry (
+  height   INTEGER NOT NULL REFERENCES rewards_snapshot_heights(height) ON DELETE CASCADE,
+  currency INTEGER NOT NULL REFERENCES currencies(id) ON DELETE RESTRICT,
+  amount   BLOB NOT NULL,
+  PRIMARY KEY (height, currency)
+) STRICT, WITHOUT ROWID;
+
+-- What each block's reward split credited to wallets in each currency, and the currency's carry
+-- after it: the full history's record of every block from HF21 (see RewardsDB::block_record).
+-- Only a full-history node has rows, which a rewind deletes but snapshot retention doesn't.
+CREATE TABLE IF NOT EXISTS rewards_block (
+  height   INTEGER NOT NULL,
+  currency INTEGER NOT NULL REFERENCES currencies(id) ON DELETE RESTRICT,
+  credited BLOB NOT NULL,
+  carried  BLOB NOT NULL,
+  PRIMARY KEY (height, currency)
+) STRICT, WITHOUT ROWID;
+
+-- The stakes returned by exits, which pay out when `payout_height` is reached
+CREATE TABLE IF NOT EXISTS delayed_payments (
+  address            INTEGER NOT NULL REFERENCES addresses(id) ON DELETE RESTRICT,
+  currency           INTEGER NOT NULL REFERENCES currencies(id) ON DELETE RESTRICT,
+  amount             BLOB    NOT NULL, -- The stake
+  payout_height      INTEGER NOT NULL, -- The height that pays it out
+  height             INTEGER NOT NULL, -- The height of the block that added it
+  block_height       INTEGER NOT NULL, -- The L2 block of the exit event
+  block_tx_index     INTEGER NOT NULL, -- The index of the event's transaction in that block
+  contributor_index  INTEGER NOT NULL, -- The index of the contributor in the node's stake
+  liquidation_amount BLOB    NOT NULL, -- The liquidation penalty, if any
+  UNIQUE(block_height, block_tx_index, contributor_index)
+) STRICT;
+CREATE INDEX IF NOT EXISTS delayed_payments_height_idx ON delayed_payments(height);
+CREATE INDEX IF NOT EXISTS delayed_payments_payout_height_idx ON delayed_payments(payout_height);
+CREATE INDEX IF NOT EXISTS delayed_payments_address_idx ON delayed_payments(address);
+)";
+
+// Version 1's snapshot columns.  NOTE: does not include `height`!
 static constexpr auto BATCHED_PAYMENTS_COLS =
         "address, amount, payout_offset, lifetime_locked_stakes, lifetime_unlocked_stakes, "
         "lifetime_liquidated_stakes, lifetime_rewards"sv;
 
-constexpr auto CREATE_REWARDS_SNAPSHOTS = R"(
+constexpr auto CREATE_V1_REWARDS_SNAPSHOTS = R"(
 CREATE TABLE IF NOT EXISTS rewards_snapshot_heights (
   height INTEGER PRIMARY KEY
 ) STRICT;
@@ -256,47 +414,30 @@ constexpr int FIXUP_ARCHIVE_CHECKSUMS = 3;
 
 constexpr int FIXUP_MAX = FIXUP_ARCHIVE_CHECKSUMS;
 
-// The correct checksums (see snapshot_checksum) of the mainnet rewards snapshots at the archive
-// heights from 1,860,000 (the first with an HF21 snapshot) to snapshots::height, in height order.
-struct checksum_record {
-    int64_t height;
-    int64_t checksum;
-};
-constexpr std::array<checksum_record, 39> MAINNET_CHECKSUMS{{
-        {1'860'000, 212'642'223'336'227'860}, {1'870'000, 227'908'952'909'310'216},
-        {1'880'000, 19'447'225'076'325'721},  {1'890'000, 22'402'200'527'873'036},
-        {1'900'000, 24'227'072'664'503'685},  {1'910'000, 23'860'853'818'958'980},
-        {1'920'000, 27'534'593'382'687'497},  {1'930'000, 29'253'180'577'013'453},
-        {1'940'000, 31'933'704'756'741'930},  {1'950'000, 34'736'651'785'730'985},
-        {1'960'000, 36'287'420'229'288'355},  {1'970'000, 36'611'760'226'901'877},
-        {1'980'000, 38'022'934'578'710'028},  {1'990'000, 39'017'719'130'647'325},
-        {2'000'000, 39'860'866'628'109'437},  {2'010'000, 43'290'759'366'518'042},
-        {2'020'000, 45'043'692'416'950'367},  {2'030'000, 46'320'117'026'002'907},
-        {2'040'000, 46'473'969'571'403'962},  {2'050'000, 48'621'523'485'447'662},
-        {2'060'000, 48'272'155'438'725'171},  {2'070'000, 48'798'802'543'353'351},
-        {2'080'000, 50'815'376'759'119'774},  {2'090'000, 54'780'042'152'017'372},
-        {2'100'000, 55'250'916'449'225'306},  {2'110'000, 58'361'398'351'142'910},
-        {2'120'000, 60'457'123'437'610'027},  {2'130'000, 62'024'676'414'820'651},
-        {2'140'000, 62'448'751'416'072'635},  {2'150'000, 62'548'375'345'799'869},
-        {2'160'000, 63'410'909'250'518'518},  {2'170'000, 64'535'602'137'212'010},
-        {2'180'000, 65'519'978'870'898'550},  {2'190'000, 66'252'351'043'857'805},
-        {2'200'000, 67'472'280'985'292'949},  {2'210'000, 67'701'447'115'653'979},
-        {2'220'000, 68'742'426'205'637'843},  {2'230'000, 69'357'224'226'298'703},
-        {2'240'000, 69'742'265'256'895'630},
-}};
-
-// The checksum of the stored snapshot at `height`, or nullopt if there is none.  A straight sum of
-// the amounts would overflow, so this is the sum of each modulo a large (but not too large) prime,
-// which verifies the aggregate without needing 128-bit math.
+// The checksum (see snapshots::checksums) of the stored mainnet snapshot at `height`, or nullopt if
+// there is none.
 static std::optional<int64_t> snapshot_checksum(Connection& conn, int64_t height) {
-    constexpr int64_t CSUM_MOD = 789012345678901;
-    return conn.prepared_get<std::optional<int64_t>>(
-            "SELECT SUM(amount % ?) FROM rewards_snapshots WHERE height = ?", CSUM_MOD, height);
+    const bool pre_hf22 = get_network_version(network_type::MAINNET, height) < hf::hf22_eth_fixup;
+    std::optional<int64_t> sum;
+    for (auto [unlocked_blob, rewards_blob] : conn.prepared_results<blob, blob>(
+                 "SELECT lifetime_unlocked_stakes, lifetime_rewards FROM rewards_snapshots"
+                 " WHERE height = ? AND currency = ?",
+                 height,
+                 SESH_INDEX)) {
+        constexpr auto table = "rewards_snapshots"sv;
+        auto unlocked = stored_amount(unlocked_blob, table, "lifetime_unlocked_stakes");
+        if (pre_hf22)
+            unlocked *= BATCH_REWARD_FACTOR;
+        *(sum ? &*sum : &sum.emplace()) += static_cast<int64_t>(
+                (unlocked + stored_amount(rewards_blob, table, "lifetime_rewards")) %
+                snapshots::CSUM_MOD);
+    }
+    return sum;
 }
 
-// The lowest height of MAINNET_CHECKSUMS whose stored snapshot fails its checksum, if any.
+// The lowest height of snapshots::checksums whose stored snapshot fails its checksum, if any.
 static std::optional<int64_t> first_failed_checksum(Connection& conn) {
-    for (const auto& [height, checksum] : MAINNET_CHECKSUMS)
+    for (const auto& [height, checksum] : snapshots::checksums)
         if (auto csum = snapshot_checksum(conn, height); csum && *csum != checksum) {
             log::warning(
                     logcat,
@@ -329,7 +470,7 @@ CREATE TABLE batch_db_height (
 ) STRICT;
 )";
 
-static void create_delayed_payments_indices(Connection& conn) {
+static void create_v1_delayed_payments_indices(Connection& conn) {
     conn.sql.exec(R"(
         CREATE INDEX IF NOT EXISTS delayed_payments_height_idx ON delayed_payments(height);
         CREATE INDEX IF NOT EXISTS delayed_payments_payout_height_idx ON delayed_payments(payout_height);
@@ -337,22 +478,39 @@ static void create_delayed_payments_indices(Connection& conn) {
     )");
 }
 
-// Creates whatever of the current tables doesn't exist yet.
-static void create_schema(Connection& conn) {
-    conn.sql.exec(CREATE_REWARDS_SNAPSHOTS);
-
-    // delayed_payments: Stores time-locked payments that will/did pay out when 'payout_height'
-    // is/was reached. This applies when SNs exit the network via dereg: upon confirmation of the
-    // associated event removing the node from the ETH side, we create a row in here which is where
-    // we store the locked stakes until they are due to be released back into the claimable rewards
-    // amount (currently 30 days after dereg, on mainnet).
-    //
-    // The rows are not deleted when they pay out, because a restore to a snapshot from before then
-    // needs them again; see RewardsDB for when they are.
+// Creates whatever of the version 1 tables doesn't exist yet, for the legacy tables to move into.
+static void create_v1_schema(Connection& conn) {
+    conn.sql.exec(CREATE_V1_REWARDS_SNAPSHOTS);
     if (!conn.table_exists("delayed_payments"))
         conn.sql.exec(CREATE_DELAYED_PAYMENTS("delayed_payments"));
-    create_delayed_payments_indices(conn);
+    create_v1_delayed_payments_indices(conn);
+}
 
+static std::optional<int> get_schema_version(Connection& conn) {
+    return conn.prepared_maybe_get<int>(
+            "SELECT value FROM properties WHERE key = 'rewards_schema_version'");
+}
+
+// Creates whatever of the current tables (and their built-in rows) doesn't exist yet.
+//
+// The rows of delayed_payments are not deleted when they pay out, because a restore to a snapshot
+// from before then needs them again; see RewardsDB for when they are.
+static void create_schema(Connection& conn, network_type nettype) {
+    conn.sql.exec(CREATE_REWARDS_TABLES);
+
+    const auto& netconf = get_config(nettype);
+    conn.prepared_exec(
+            "INSERT INTO currencies (id, address, height) VALUES (?, ?, 0), (?, ?, 0)"
+            " ON CONFLICT (id) DO NOTHING",
+            SESH_INDEX,
+            span_guts(tools::make_from_hex_guts<eth::address>(netconf.ETHEREUM_SESH_TOKEN)),
+            FOLD_INDEX,
+            span_guts(tools::make_from_hex_guts<eth::address>(netconf.ETHEREUM_FOLD_TOKEN)));
+
+    conn.prepared_exec(
+            "INSERT INTO properties (key, value) VALUES ('rewards_schema_version', ?)"
+            " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            REWARDS_SCHEMA_VERSION);
     if (!get_fixup_version(conn))
         set_fixup_version(conn, FIXUP_MAX);
 }
@@ -452,7 +610,7 @@ DROP TABLE batch_db_info;
     }
 
     // Not all of these were present if the table was created before 11.4.0:
-    create_delayed_payments_indices(conn);
+    create_v1_delayed_payments_indices(conn);
 
     // NOTE: The archive table stores copies of 'batch_payments_accrued' rows at
     // intervals of 'HISTORY_ARCHIVE_INTERVAL' blocks in a rolling window of
@@ -828,6 +986,104 @@ static void migrate_legacy_tables(Connection& conn) {
             h);
 }
 
+// Moves the version 1 tables into the current ones: snapshot rows with a payout offset (the OXEN
+// batch balances from before HF21) into rewards_snapshots_oxen, and all others into
+// rewards_snapshots as SESH, without their claimable `amount` (which is derived from the lifetime
+// values); the delayed payments as SESH.
+static void migrate_v1_tables(Connection& conn, network_type nettype) {
+    // (The old indices go first, as the new ones have the same names.)
+    conn.sql.exec(R"(
+        DROP INDEX IF EXISTS delayed_payments_height_idx;
+        DROP INDEX IF EXISTS delayed_payments_payout_height_idx;
+        DROP INDEX IF EXISTS delayed_payments_eth_address_idx;
+        ALTER TABLE rewards_snapshots RENAME TO rewards_snapshots_v1;
+        ALTER TABLE delayed_payments RENAME TO delayed_payments_v1;
+    )");
+    create_schema(conn, nettype);
+
+    int64_t lifetime_rows = 0, oxen_rows = 0, delayed_rows = 0;
+    for (auto [h, addr, offset, locked, unlocked, liquidated, rewards, amount] :
+         conn.prepared_results<
+                 int64_t,
+                 blob,
+                 std::optional<int32_t>,
+                 int64_t,
+                 int64_t,
+                 int64_t,
+                 int64_t,
+                 int64_t>(
+                 "SELECT height, address, payout_offset, lifetime_locked_stakes,"
+                 " lifetime_unlocked_stakes, lifetime_liquidated_stakes, lifetime_rewards, amount"
+                 " FROM rewards_snapshots_v1")) {
+        if (offset) {
+            if (locked || unlocked || liquidated || rewards)
+                throw std::runtime_error{
+                        "Unable to convert the rewards tables: the OXEN batch balance of a {}-byte "
+                        "address at height {} has lifetime values"_format(addr.size(), h)};
+            conn.prepared_exec(
+                    "INSERT INTO rewards_snapshots_oxen (height, address, amount, payout_offset)"
+                    " VALUES (?, ?, ?, ?)",
+                    h,
+                    addr,
+                    amount,
+                    *offset);
+            oxen_rows++;
+        } else {
+            constexpr auto table = "rewards_snapshots"sv;
+            conn.prepared_exec(
+                    "INSERT INTO rewards_snapshots (height, address, currency,"
+                    " lifetime_locked_stakes, lifetime_unlocked_stakes, lifetime_liquidated_stakes,"
+                    " lifetime_rewards) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    h,
+                    address_id(conn, addr),
+                    SESH_INDEX,
+                    oxen::to_be_minimal(from_v1_int(locked, table, "lifetime_locked_stakes"))
+                            .span(),
+                    oxen::to_be_minimal(from_v1_int(unlocked, table, "lifetime_unlocked_stakes"))
+                            .span(),
+                    oxen::to_be_minimal(
+                            from_v1_int(liquidated, table, "lifetime_liquidated_stakes"))
+                            .span(),
+                    oxen::to_be_minimal(from_v1_int(rewards, table, "lifetime_rewards")).span());
+            lifetime_rows++;
+        }
+    }
+
+    for (auto [addr, amount, liquidation, payout_h, h, block_h, tx_index, contributor] :
+         conn.prepared_results<blob, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>(
+                 "SELECT eth_address, amount, liquidation_amount, payout_height, height,"
+                 " block_height, block_tx_index, contributor_index FROM delayed_payments_v1")) {
+        constexpr auto table = "delayed_payments"sv;
+        conn.prepared_exec(
+                "INSERT INTO delayed_payments (address, currency, amount, liquidation_amount,"
+                " payout_height, height, block_height, block_tx_index, contributor_index)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                address_id(conn, addr),
+                SESH_INDEX,
+                oxen::to_be_minimal(from_v1_int(amount, table, "amount")).span(),
+                oxen::to_be_minimal(from_v1_int(liquidation, table, "liquidation_amount")).span(),
+                payout_h,
+                h,
+                block_h,
+                tx_index,
+                contributor);
+        delayed_rows++;
+    }
+
+    conn.sql.exec(R"(
+        DROP TABLE rewards_snapshots_v1;
+        DROP TABLE delayed_payments_v1;
+    )");
+    log::info(
+            globallogcat,
+            "Converted the rewards tables to version {}: {} snapshot rows, {} OXEN batch balances, "
+            "{} delayed payments",
+            REWARDS_SCHEMA_VERSION,
+            lifetime_rows,
+            oxen_rows,
+            delayed_rows);
+}
+
 uint64_t RewardsDB::hf19_height() const {
     return hard_fork_begins(nettype, hf::hf19_reward_batching)
             .value_or(std::numeric_limits<uint64_t>::max());
@@ -839,61 +1095,113 @@ static bool have_stored_snapshot(Connection& conn, uint64_t height) {
             as_i64(height));
 }
 
+// The currencies of the `currencies` table, by index (which is consecutive from 0).
+static std::vector<RewardsDB::currency_row> load_currencies(Connection& conn) {
+    std::vector<RewardsDB::currency_row> result;
+    for (auto [id, address, height] :
+         conn.prepared_results<int64_t, blob_guts<eth::address>, int64_t>(
+                 "SELECT id, address, height FROM currencies ORDER BY id")) {
+        if (id != static_cast<int64_t>(result.size()))
+            throw std::runtime_error{
+                    "Invalid currencies table: no currency {}"_format(result.size())};
+        result.push_back({address, as_u64(height)});
+    }
+    return result;
+}
+
 void RewardsDB::load_stored(Connection& conn, uint64_t new_height) {
     conn.prepared_exec("DELETE FROM rewards_snapshot_heights WHERE height > ?", as_i64(new_height));
     conn.prepared_exec("DELETE FROM delayed_payments WHERE height > ?", as_i64(new_height));
+    conn.prepared_exec("DELETE FROM rewards_block WHERE height > ?", as_i64(new_height));
+    conn.prepared_exec("DELETE FROM currencies WHERE height > ?", as_i64(new_height));
+    auto currencies_loaded = load_currencies(conn);
 
-    accrued_rows rows;
-    for (auto [addr, amount, offset, locked, unlocked, liquidated, rewards] :
-         conn.prepared_results<
-                 blob,
-                 int64_t,
-                 std::optional<int32_t>,
-                 int64_t,
-                 int64_t,
-                 int64_t,
-                 int64_t>(
-                 "SELECT {} FROM rewards_snapshots WHERE height = ?"_format(BATCHED_PAYMENTS_COLS),
-                 as_i64(new_height)))
-        rows.emplace_back(
-                address_from_blob(addr),
-                accrued_row{
-                        .amount = amount,
-                        .payout_offset = offset,
-                        .lifetime_locked_stakes = locked,
-                        .lifetime_unlocked_stakes = unlocked,
-                        .lifetime_liquidated_stakes = liquidated,
-                        .lifetime_rewards = rewards});
+    lifetime_rows lifetime_loaded;
+    for (auto [addr, currency, locked, unlocked, liquidated, rewards] :
+         conn.prepared_results<blob, int64_t, blob, blob, blob, blob>(
+                 "SELECT a.address, s.currency, s.lifetime_locked_stakes,"
+                 " s.lifetime_unlocked_stakes, s.lifetime_liquidated_stakes, s.lifetime_rewards"
+                 " FROM rewards_snapshots s JOIN addresses a ON a.id = s.address"
+                 " WHERE s.height = ?",
+                 as_i64(new_height))) {
+        constexpr auto table = "rewards_snapshots"sv;
+        lifetime_loaded.emplace_back(
+                lifetime_key{address_from_blob(addr), static_cast<uint32_t>(currency)},
+                lifetime_row{
+                        .lifetime_locked_stakes =
+                                stored_amount(locked, table, "lifetime_locked_stakes"),
+                        .lifetime_unlocked_stakes =
+                                stored_amount(unlocked, table, "lifetime_unlocked_stakes"),
+                        .lifetime_liquidated_stakes =
+                                stored_amount(liquidated, table, "lifetime_liquidated_stakes"),
+                        .lifetime_rewards = stored_amount(rewards, table, "lifetime_rewards")});
+    }
+
+    oxen_rows oxen_loaded;
+    for (auto [addr, amount, offset] : conn.prepared_results<blob, int64_t, std::optional<int32_t>>(
+                 "SELECT address, amount, payout_offset FROM rewards_snapshots_oxen"
+                 " WHERE height = ?",
+                 as_i64(new_height))) {
+        if (!offset)
+            throw std::runtime_error{
+                    "Invalid stored OXEN batch balance at height {}: it has no payout_offset"_format(
+                            new_height)};
+        oxen_loaded.emplace_back(
+                address_from_blob(addr), oxen_row{.amount = amount, .payout_offset = *offset});
+    }
+
+    carry_history::rows carry_loaded;
+    for (auto [currency, amount] : conn.prepared_results<int64_t, blob>(
+                 "SELECT currency, amount FROM rewards_carry WHERE height = ?",
+                 as_i64(new_height))) {
+        auto value = stored_amount(amount, "rewards_carry", "amount");
+        if (value == 0)
+            throw std::runtime_error{
+                    "Invalid stored carry of currency {} at height {}: a zero carry has no row"_format(
+                            currency, new_height)};
+        carry_loaded.emplace_back(static_cast<uint32_t>(currency), value);
+    }
 
     std::vector<delayed_payment> pending_payments;
-    for (auto [addr, amount, liquidation, payout_h, h, block_h, tx_index, contributor] :
+    for (auto [addr, currency, amount, liquidation, payout_h, h, block_h, tx_index, contributor] :
          conn.prepared_results<
                  blob_guts<eth::address>,
                  int64_t,
-                 int64_t,
+                 blob,
+                 blob,
                  int64_t,
                  int64_t,
                  int64_t,
                  int64_t,
                  int64_t>(
-                 "SELECT eth_address, amount, liquidation_amount, payout_height, height,"
-                 " block_height, block_tx_index, contributor_index"
-                 " FROM delayed_payments WHERE payout_height > ?",
-                 as_i64(new_height)))
+                 "SELECT a.address, d.currency, d.amount, d.liquidation_amount, d.payout_height,"
+                 " d.height, d.block_height, d.block_tx_index, d.contributor_index"
+                 " FROM delayed_payments d JOIN addresses a ON a.id = d.address"
+                 " WHERE d.payout_height > ?",
+                 as_i64(new_height))) {
+        constexpr auto table = "delayed_payments"sv;
         pending_payments.push_back(
                 {.addr = addr,
-                 .amount = amount,
-                 .liquidation = liquidation,
+                 .currency = static_cast<uint32_t>(currency),
+                 .amount = stored_amount(amount, table, "amount"),
+                 .liquidation = stored_amount(liquidation, table, "liquidation_amount"),
                  .payout_height = as_u64(payout_h),
                  .height = as_u64(h),
                  .block_height = static_cast<uint32_t>(block_h),
                  .block_tx_index = static_cast<uint32_t>(tx_index),
                  .contributor_index = static_cast<uint32_t>(contributor)});
+    }
 
     pending.reset();
     std::unique_lock lock{mutex};
-    history.reset(new_height, rows);
+    lifetime.reset(new_height, lifetime_loaded);
+    oxen.reset(new_height, oxen_loaded);
+    carry.reset(new_height, carry_loaded);
+    // A snapshot doesn't have what its own block credited
+    credits.reset(new_height, {});
+    credited_from = new_height + 1;
     delayed = std::move(pending_payments);
+    currencies = std::move(currencies_loaded);
     height = new_height;
 }
 
@@ -912,12 +1220,13 @@ void RewardsDB::reset_to(Connection& conn, uint64_t new_height) {
     conn.sql.exec(R"(
         DELETE FROM rewards_snapshot_heights;
         DELETE FROM delayed_payments;
+        DELETE FROM rewards_block;
     )");
     load_stored(conn, new_height);
 }
 
 bool RewardsDB::can_restore(uint64_t h) const {
-    if (history.contains(h) || h < hf19_height())
+    if (lifetime.contains(h) || h < hf19_height())
         return true;
     auto conn = db.conn();
     return have_stored_snapshot(conn, h);
@@ -929,14 +1238,20 @@ void RewardsDB::blockchain_detached(uint64_t new_height, SQLite::Transaction* ac
     const uint64_t prev_height = height;
 
     std::string_view from;
-    if (history.contains(new_height)) {
+    if (lifetime.contains(new_height)) {
         conn.prepared_exec(
                 "DELETE FROM rewards_snapshot_heights WHERE height > ?", as_i64(new_height));
         conn.prepared_exec("DELETE FROM delayed_payments WHERE height > ?", as_i64(new_height));
+        conn.prepared_exec("DELETE FROM rewards_block WHERE height > ?", as_i64(new_height));
+        conn.prepared_exec("DELETE FROM currencies WHERE height > ?", as_i64(new_height));
         pending.reset();
         std::unique_lock lock{mutex};
-        history.rewind(new_height);
+        lifetime.rewind(new_height);
+        oxen.rewind(new_height);
+        carry.rewind(new_height);
+        credits.rewind(new_height);
         std::erase_if(delayed, [new_height](const auto& d) { return d.height > new_height; });
+        std::erase_if(currencies, [new_height](const auto& c) { return c.height > new_height; });
         height = new_height;
         from = "memory";
     } else if (have_stored_snapshot(conn, new_height)) {
@@ -968,161 +1283,235 @@ void RewardsDB::discard_pending() {
 void RewardsDB::copy_state_from(const RewardsDB& other) {
     std::shared_lock other_lock{other.mutex};
     std::unique_lock lock{mutex};
-    history = other.history;
+    lifetime = other.lifetime;
+    oxen = other.oxen;
+    carry = other.carry;
+    credits = other.credits;
+    credited_from = other.credited_from;
     delayed = other.delayed;
+    currencies = other.currencies;
     height = other.height;
     pending.reset();
 }
 
-// The row of `addr` at the current height, which (as the values every block builds on) must be
-// known.
-static std::optional<accrued_row> current_row(
-        const accrued_history& history, const rewards_address& addr, uint64_t height) {
-    auto r = history.lookup(addr, height);
+std::vector<RewardsDB::block_reward_record> RewardsDB::record_in_memory(uint64_t h) const {
+    std::vector<block_reward_record> record;
+    // Before HF23 only SESH pays, and never carries
+    const size_t count = is_hard_fork_at_least(nettype, feature::WEIGHTED_REWARD_SPLIT, h)
+                               ? static_cast<size_t>(std::ranges::count_if(
+                                         currencies, [h](const auto& c) { return c.height <= h; }))
+                               : 1;
+    for (uint32_t c = 0; c < count; c++)
+        record.push_back(
+                {.currency = c,
+                 .credited = credits.lookup(c, h).row.value_or(oxen::uint128{}),
+                 .carried = carry.lookup(c, h).row.value_or(oxen::uint128{})});
+    return record;
+}
+
+std::optional<std::vector<RewardsDB::block_reward_record>> RewardsDB::block_record(
+        uint64_t h) const {
+    if (!is_hard_fork_at_least(nettype, hf::hf21_eth, h))
+        return std::nullopt;
+    {
+        std::shared_lock lock{mutex};
+        if (h >= credited_from && credits.contains(h))
+            return record_in_memory(h);
+    }
+    if (!full_history)
+        return std::nullopt;
+    std::vector<block_reward_record> record;
+    auto conn = db.conn();
+    for (auto [currency, credited_blob, carried_blob] : conn.prepared_results<int64_t, blob, blob>(
+                 "SELECT currency, credited, carried FROM rewards_block WHERE height = ?"
+                 " ORDER BY currency",
+                 as_i64(h)))
+        record.push_back(
+                {.currency = static_cast<uint32_t>(currency),
+                 .credited = stored_amount(credited_blob, "rewards_block", "credited"),
+                 .carried = stored_amount(carried_blob, "rewards_block", "carried")});
+    if (record.empty())
+        return std::nullopt;
+    return record;
+}
+
+size_t RewardsDB::currency_count() const {
+    std::shared_lock lock{mutex};
+    return currencies.size();
+}
+
+std::vector<eth::address> RewardsDB::currency_tokens() const {
+    std::shared_lock lock{mutex};
+    std::vector<eth::address> tokens;
+    tokens.reserve(currencies.size());
+    for (const auto& c : currencies)
+        tokens.push_back(c.token);
+    return tokens;
+}
+
+// The row at the current height, which (as the values every block builds on) must be known.
+template <typename History, typename Key>
+static auto current_row(const History& history, const Key& key, uint64_t height) {
+    auto r = history.lookup(key, height);
     if (!r.known)
         throw std::logic_error{
                 "Internal error: the rewards at the current height {} are unknown"_format(height)};
     return std::move(r.row);
 }
 
-std::optional<accrued_row> RewardsDB::pending_lookup(const rewards_address& addr) const {
+std::optional<lifetime_row> RewardsDB::pending_lookup(const lifetime_key& key) const {
     if (pending)
-        if (auto it = pending->accrued.find(addr); it != pending->accrued.end())
+        if (auto it = pending->lifetime.find(key); it != pending->lifetime.end())
             return it->second;
-    return current_row(history, addr, height);
+    return current_row(lifetime, key, height);
 }
 
-accrued_row& RewardsDB::pending_row(
-        const rewards_address& addr, std::optional<int32_t> payout_offset) {
+std::optional<oxen_row> RewardsDB::pending_lookup(const rewards_address& addr) const {
+    if (pending)
+        if (auto it = pending->oxen.find(addr); it != pending->oxen.end())
+            return it->second;
+    return current_row(oxen, addr, height);
+}
+
+RewardsDB::address_rows RewardsDB::pending_rows(const rewards_address& addr) const {
+    return {pending_lookup(lifetime_key{addr, SESH_INDEX}), pending_lookup(addr)};
+}
+
+lifetime_row& RewardsDB::pending_row(const lifetime_key& key) {
     if (!pending)
         pending.emplace();
-    auto [it, inserted] = pending->accrued.try_emplace(addr);
+    auto [it, inserted] = pending->lifetime.try_emplace(key);
     if (inserted)
-        it->second = current_row(history, addr, height);
+        it->second = current_row(lifetime, key, height);
+    if (!it->second)
+        it->second.emplace();
+    return *it->second;
+}
+
+oxen_row& RewardsDB::pending_row(const rewards_address& addr, int32_t payout_offset) {
+    if (!pending)
+        pending.emplace();
+    auto [it, inserted] = pending->oxen.try_emplace(addr);
+    if (inserted)
+        it->second = current_row(oxen, addr, height);
     if (!it->second)
         it->second.emplace().payout_offset = payout_offset;
     return *it->second;
 }
 
-void RewardsDB::update_pending_rows(const std::function<bool(accrued_row&)>& f) {
+oxen::uint128 RewardsDB::pending_carry(uint32_t currency) const {
+    if (pending)
+        if (auto it = pending->carry.find(currency); it != pending->carry.end())
+            return it->second.value_or(oxen::uint128{});
+    return current_row(carry, currency, height).value_or(oxen::uint128{});
+}
+
+void RewardsDB::set_pending_carry(uint32_t currency, const oxen::uint128& amount) {
     if (!pending)
         pending.emplace();
-    history.for_each(height, [this](const auto& addr, const auto& row) {
-        pending->accrued.try_emplace(addr, row);
+    auto& change = pending->carry[currency];
+    if (amount == 0)
+        change.reset();
+    else
+        change = amount;
+}
+
+void RewardsDB::set_pending_credited(uint32_t currency, const oxen::uint128& amount) {
+    if (!pending)
+        pending.emplace();
+    pending->credited[currency] = amount;
+}
+
+void RewardsDB::update_pending_rows(const std::function<bool(lifetime_row&)>& f) {
+    if (!pending)
+        pending.emplace();
+    lifetime.for_each(height, [this](const auto& key, const auto& row) {
+        pending->lifetime.try_emplace(key, row);
     });
-    for (auto& [addr, row] : pending->accrued)
+    for (auto& [key, row] : pending->lifetime)
         if (row && !f(*row))
             row.reset();
 }
 
-// Adds a delayed payment's amounts to `payments`
-static void add_delayed(block_payments& payments, const delayed_payment& d) {
-    auto& payment = payments[d.addr];
-    payment.amount += reward_money::from_db_atomic(d.amount);
-    payment.liquidation += reward_money::from_db_atomic(d.liquidation);
+void RewardsDB::update_pending_rows(const std::function<bool(oxen_row&)>& f) {
+    if (!pending)
+        pending.emplace();
+    oxen.for_each(height, [this](const auto& addr, const auto& row) {
+        pending->oxen.try_emplace(addr, row);
+    });
+    for (auto& [addr, row] : pending->oxen)
+        if (row && !f(*row))
+            row.reset();
 }
 
 // The caller holds (at least) a shared lock on the in-memory state, or is the block thread.
+//
+// A wallet_info is of SESH alone (its rows are SESH's, and it counts SESH's delayed payments):
+// reward_money can't hold other currencies' amounts, which (as FOLD stakes do) can exceed 2^63.
 RewardsDB::wallet_info RewardsDB::make_wallet_info(
         uint64_t at_height,
         const rewards_address& addr,
-        const std::optional<accrued_row>& row,
+        const address_rows& rows,
         std::optional<hf> hf_version) const {
-    wallet_info info{at_height, row.has_value()};
-    if (row) {
-        const auto* eth_addr = std::get_if<eth::address>(&addr);
-        assert(row->amount >= 0);
+    wallet_info info{at_height, rows.lifetime || rows.oxen};
+    if (!info.found)
+        return info;
 
-        if (!hf_version)
-            hf_version = get_network_version(nettype, at_height);
-        auto& amount = info.amount;
-        auto& lifetime_locked_stakes = info.lifetime_locked_stakes;
-        auto& lifetime_unlocked_stakes = info.lifetime_unlocked_stakes;
-        auto& lifetime_liquidated_stakes = info.lifetime_liquidated_stakes;
-        auto& lifetime_rewards = info.lifetime_rewards;
-        amount = reward_money::from_db_amount(row->amount, *hf_version);
-        lifetime_locked_stakes = reward_money::from_db_atomic(row->lifetime_locked_stakes);
-        lifetime_unlocked_stakes = reward_money::from_db_atomic(row->lifetime_unlocked_stakes);
-        lifetime_liquidated_stakes = reward_money::from_db_atomic(row->lifetime_liquidated_stakes);
-        lifetime_rewards = reward_money::from_db_amount(row->lifetime_rewards, *hf_version);
-        // LOCKED = STAKES_IN - STAKES_OUT, where STAKES_IN are contributions made, and STAKES_OUT
-        // consists of both the amount that got released back to you (lifetime_unlocked_stakes)
-        // *and* any liquidation amounts that got subtracted from your balance in case of a
-        // liquidation (to match the liquidation amount that got transferred into the pool and
-        // liquidator via the SNRewards contract liquidation call).
-        info.locked_stakes =
-                lifetime_locked_stakes - lifetime_unlocked_stakes - lifetime_liquidated_stakes;
+    if (!hf_version)
+        hf_version = get_network_version(nettype, at_height);
+    if (rows.lifetime) {
+        const auto& row = *rows.lifetime;
+        info.lifetime_locked_stakes =
+                reward_money::from_db_atomic(as_db_int(row.lifetime_locked_stakes));
+        info.lifetime_unlocked_stakes =
+                reward_money::from_db_atomic(as_db_int(row.lifetime_unlocked_stakes));
+        info.lifetime_liquidated_stakes =
+                reward_money::from_db_atomic(as_db_int(row.lifetime_liquidated_stakes));
+        info.lifetime_rewards =
+                reward_money::from_db_amount(as_db_int(row.lifetime_rewards), *hf_version);
+        // Whatever stakes came back via unlocking, plus every reward ever earned; liquidated
+        // amounts don't come back, and so aren't in `lifetime_unlocked_stakes`.
+        info.amount = info.lifetime_unlocked_stakes + info.lifetime_rewards;
+    } else {
+        assert(rows.oxen->amount >= 0);
+        info.amount = reward_money::from_db_amount(rows.oxen->amount, *hf_version);
+    }
+    // LOCKED = STAKES_IN - STAKES_OUT, where STAKES_IN are contributions made, and STAKES_OUT
+    // consists of both the amount that got released back to you (lifetime_unlocked_stakes)
+    // *and* any liquidation amounts that got subtracted from your balance in case of a
+    // liquidation (to match the liquidation amount that got transferred into the pool and
+    // liquidator via the SNRewards contract liquidation call).
+    info.locked_stakes = info.lifetime_locked_stakes - info.lifetime_unlocked_stakes -
+                         info.lifetime_liquidated_stakes;
 
-        // NOTE: Some of these fields are only enumerated on ETH addresses so gate error
-        // checking behind said flag.
-        if (eth_addr) {
-            assert(!lifetime_locked_stakes.negative());
-            assert(!lifetime_unlocked_stakes.negative());
-            assert(!lifetime_rewards.negative());
-
-            // Your lifetime claimable amount (`amount`) should equal exactly whatever stakes came
-            // back to you via unlocking, plus whatever rewards you have ever earned.  (But no
-            // liquidated amounts, since those *don't* come back to you and don't enter
-            // `unlocked_stakes`):
-            auto rederived = lifetime_unlocked_stakes + lifetime_rewards;
-            if (amount != rederived) {
-                // clang-format off
-                // NOTE: The affected address that we patched up in the fixups in SNL received a
-                // payment before the fix could be applied so this assert would trigger. 2 blocks
-                // later at 1871520 is when their DB entry is sorted, so we add an exception here to
-                // skip it.
-                //
-                // [sqlite/db_sqlite.cpp:872] Internal error: SN contributor 0x7AaF70e681F17aae9284dC311431341CB7b64A43 at height 1871518 lifetime claimable mismatch:
-                // lifetime claimable 34.840001830887 != 18766.090001830887 (= 16.090001830887 rewards + 18750 unlocked - 0 liquidated)
-                // db_sqlite.cpp:873: wallet_info(...): Assertion `amount == rederived' failed.
-                // clang-format on
-                bool skip = nettype == network_type::MAINNET && at_height == 1871518;
-                if (!skip) {
-                    log::error(
-                            logcat,
-                            "Internal error: SN contributor {} at height {} lifetime claimable "
-                            "mismatch:\n"
-                            "lifetime claimable {} != {} (= {} rewards + {} unlocked) [lifetime "
-                            "stakes={}, liquidated={}]",
-                            log_addr{*eth_addr},
-                            at_height,
-                            amount,
-                            rederived,
-                            lifetime_rewards,
-                            lifetime_unlocked_stakes,
-                            lifetime_locked_stakes,
-                            lifetime_liquidated_stakes);
-                    assert(amount == rederived);
-                }
-            }
-
-            // NOTE: Delayed payments is only supported on ETH addresses
-            for (const auto& d : delayed) {
-                if (d.addr != *eth_addr || d.height > at_height || d.payout_height <= at_height)
-                    continue;
-                if (d.amount >= d.liquidation)
-                    info.timelocked_stakes +=
-                            reward_money::from_db_atomic(d.amount - d.liquidation);
-                else {
-                    log::error(
-                            logcat,
-                            "Internal error: delayed payment liquidation value ({}) is higher than "
-                            "the amount ({})",
-                            d.liquidation,
-                            d.amount);
-                    assert(d.amount >= d.liquidation);
-                }
+    // NOTE: Delayed payments is only supported on ETH addresses
+    if (const auto* eth_addr = std::get_if<eth::address>(&addr)) {
+        for (const auto& d : delayed) {
+            if (d.addr != *eth_addr || d.currency != SESH_INDEX || d.height > at_height ||
+                d.payout_height <= at_height)
+                continue;
+            if (d.amount >= d.liquidation)
+                info.timelocked_stakes +=
+                        reward_money::from_db_atomic(as_db_int(d.amount - d.liquidation));
+            else {
+                log::error(
+                        logcat,
+                        "Internal error: delayed payment liquidation value ({}) is higher than "
+                        "the amount ({})",
+                        d.liquidation,
+                        d.amount);
+                assert(d.amount >= d.liquidation);
             }
         }
     }
     return info;
 }
 
-void RewardsDB::add_sn_rewards(
-        hf hf_version, const block_payments& payments, bool rewards_payment) {
+oxen::uint128 RewardsDB::add_sn_rewards(hf hf_version, const block_payments& payments) {
     log::trace(logcat, "RewardsDB::{}", __func__);
 
     const auto& netconf = get_config(nettype);
+    oxen::uint128 credited;
     for (const auto& [vaddr, payment] : payments) {
         auto amount = payment.amount - payment.liquidation;
 
@@ -1133,20 +1522,50 @@ void RewardsDB::add_sn_rewards(
                 amount);
 
         if (hf_version >= hf::hf21_eth) {
-            auto& row = pending_row(vaddr);
-            row.amount += amount.to_db_amount(hf_version);
-            if (rewards_payment)
-                row.lifetime_rewards += amount.to_db_amount(hf_version);
-            else {
-                row.lifetime_unlocked_stakes += amount.to_db_atomic();
-                row.lifetime_liquidated_stakes += payment.liquidation.to_db_atomic();
-            }
+            const lifetime_key key{vaddr, SESH_INDEX};
+            const auto reward = nonnegative_amount(
+                    amount.to_db_amount(hf_version), "reward", vaddr, key.currency, nettype);
+            pending_row(key).lifetime_rewards += reward;
+            credited += reward;
         } else {
-            assert(rewards_payment);
             auto offset = static_cast<int32_t>(
                     std::get<account_public_address>(vaddr).modulus(netconf.BATCHING_INTERVAL));
             pending_row(vaddr, offset).amount += amount.to_db_amount(hf_version);
         }
+    }
+    if (hf_version < hf::hf22_eth_fixup)
+        credited = credited / BATCH_REWARD_FACTOR;
+    return credited;
+}
+
+void RewardsDB::add_stake_returns(const stake_returns& returns) {
+    for (const auto& [key, ret] : returns) {
+        log::trace(
+                logcat,
+                "Returning stakes of {} (liquidated {}) to {} in currency {}",
+                ret.amount,
+                ret.liquidation,
+                log_addr{key.address, nettype},
+                key.currency);
+        auto unlocked = ret.amount - ret.liquidation;
+        auto liquidated = ret.liquidation;
+        // The SN list never liquidates more than the stake; if it did, the whole stake counts as
+        // liquidated, as nothing of it came back.
+        if (ret.liquidation > ret.amount) {
+            log::error(
+                    logcat,
+                    "Internal error: stake of {} returned to {} in currency {} has a larger "
+                    "liquidation ({}); liquidating all of it",
+                    ret.amount,
+                    log_addr{key.address, nettype},
+                    key.currency,
+                    ret.liquidation);
+            unlocked = 0;
+            liquidated = ret.amount;
+        }
+        auto& row = pending_row(key);
+        row.lifetime_unlocked_stakes += unlocked;
+        row.lifetime_liquidated_stakes += liquidated;
     }
 }
 
@@ -1193,10 +1612,10 @@ std::vector<batch_sn_payment> RewardsDB::get_sn_payments(uint64_t block_height) 
     const auto offset = static_cast<int32_t>(block_height % conf.BATCHING_INTERVAL);
     const auto min_amount =
             static_cast<int64_t>(conf.MIN_BATCH_PAYMENT_AMOUNT * BATCH_REWARD_FACTOR);
-    accrued_rows due;
+    oxen_rows due;
     {
         std::shared_lock lock{mutex};
-        history.for_each(history.newest(), [&](const auto& addr, const auto& row) {
+        oxen.for_each(oxen.newest(), [&](const auto& addr, const auto& row) {
             if (pre_hf21_final_payout || (row.payout_offset == offset && row.amount >= min_amount))
                 due.emplace_back(addr, row);
         });
@@ -1243,22 +1662,31 @@ std::vector<batch_sn_payment> RewardsDB::get_sn_payments(uint64_t block_height) 
     return payments;
 }
 
+std::optional<RewardsDB::address_rows> RewardsDB::rows_at(
+        const rewards_address& addr, uint64_t at_height) const {
+    auto l = lifetime.lookup(lifetime_key{addr, SESH_INDEX}, at_height);
+    auto o = oxen.lookup(addr, at_height);
+    if (!l.known || !o.known)
+        return std::nullopt;
+    return address_rows{std::move(l.row), std::move(o.row)};
+}
+
 RewardsDB::wallet_info RewardsDB::current_wallet_info(const rewards_address& address) const {
     std::shared_lock lock{mutex};
-    auto h = history.newest();
-    auto r = history.lookup(address, h);
-    if (!r.known)
+    auto h = lifetime.newest();
+    auto rows = rows_at(address, h);
+    if (!rows)
         return {};
-    return make_wallet_info(h, address, r.row);
+    return make_wallet_info(h, address, *rows);
 }
 
 std::optional<RewardsDB::wallet_info> RewardsDB::wallet_info_at(
         const rewards_address& address, uint64_t at_height) const {
     std::shared_lock lock{mutex};
-    auto r = history.lookup(address, at_height);
-    if (!r.known)
+    auto rows = rows_at(address, at_height);
+    if (!rows)
         return std::nullopt;
-    return make_wallet_info(at_height, address, r.row);
+    return make_wallet_info(at_height, address, *rows);
 }
 
 RewardsDB::wallet_info RewardsDB::get_accrued_rewards(const eth::address& address) const {
@@ -1281,24 +1709,154 @@ std::optional<RewardsDB::wallet_info> RewardsDB::get_accrued_rewards(
 
 RewardsDB::wallet_info RewardsDB::pending_accrued_rewards(
         const eth::address& address, hf hf_version) const {
-    return make_wallet_info(height, address, pending_lookup(address), hf_version);
+    return make_wallet_info(height, address, pending_rows(address), hf_version);
 }
 
 std::vector<std::pair<rewards_address, RewardsDB::wallet_info>> RewardsDB::get_all_accrued_rewards()
         const {
     log::trace(logcat, "RewardsDB::{}", __func__);
 
-    std::vector<std::pair<rewards_address, wallet_info>> result;
     std::shared_lock lock{mutex};
-    auto h = history.newest();
-    for (const auto& [addr, row] : history.snapshot_rows(h))
-        result.emplace_back(addr, make_wallet_info(h, addr, row));
+    auto h = lifetime.newest();
+    std::map<rewards_address, address_rows, rewards_address_less> rows;
+    lifetime.for_each(h, [&rows](const lifetime_key& key, const lifetime_row& row) {
+        if (key.currency == SESH_INDEX)
+            rows[key.address].lifetime = row;
+    });
+    oxen.for_each(h, [&rows](const rewards_address& addr, const oxen_row& row) {
+        rows[addr].oxen = row;
+    });
+
+    std::vector<std::pair<rewards_address, wallet_info>> result;
+    result.reserve(rows.size());
+    for (const auto& [addr, r] : rows)
+        result.emplace_back(addr, make_wallet_info(h, addr, r));
+    return result;
+}
+
+// A row's stakes still locked: staked and neither returned nor liquidated (this includes those
+// waiting in delayed payments); 0 if more came back than was staked, which only a bug elsewhere
+// makes.
+static oxen::uint128 locked_stakes(const lifetime_row& row) {
+    const auto out = row.lifetime_unlocked_stakes + row.lifetime_liquidated_stakes;
+    return out > row.lifetime_locked_stakes ? oxen::uint128{} : row.lifetime_locked_stakes - out;
+}
+
+std::vector<RewardsDB::currency_wallet_info> RewardsDB::make_currency_wallet_infos(
+        const eth::address& address,
+        uint64_t at_height,
+        const std::vector<std::optional<lifetime_row>>& rows) const {
+    const bool milli_rewards = get_network_version(nettype, at_height) < hf::hf22_eth_fixup;
+    std::vector<currency_wallet_info> result(currencies.size());
+    for (uint32_t c = 0; c < currencies.size(); c++) {
+        auto& info = result[c];
+        info.currency = c;
+        info.token = currencies[c].token;
+        if (const auto& row = rows[c]) {
+            info.found = true;
+            info.lifetime_locked_stakes = row->lifetime_locked_stakes;
+            info.lifetime_unlocked_stakes = row->lifetime_unlocked_stakes;
+            info.lifetime_liquidated_stakes = row->lifetime_liquidated_stakes;
+            // Rewards are milli-atomic before HF22 (as wallet_info's amounts take them, the
+            // subatomic part dropped)
+            info.lifetime_rewards = row->lifetime_rewards;
+            if (milli_rewards)
+                info.lifetime_rewards /= uint64_t{BATCH_REWARD_FACTOR};
+            info.claimable = info.lifetime_unlocked_stakes + info.lifetime_rewards;
+            info.locked_stakes = locked_stakes(*row);
+        }
+    }
+    for (const auto& d : delayed) {
+        if (d.addr != address || d.height > at_height || d.payout_height <= at_height ||
+            d.currency >= result.size())
+            continue;
+        if (d.amount >= d.liquidation)
+            result[d.currency].timelocked_stakes += d.amount - d.liquidation;
+        else
+            log::error(
+                    logcat,
+                    "Internal error: delayed payment liquidation value ({}) is higher than the "
+                    "amount ({})",
+                    d.liquidation,
+                    d.amount);
+    }
+    return result;
+}
+
+std::optional<std::vector<RewardsDB::currency_wallet_info>> RewardsDB::currency_wallet_infos(
+        const eth::address& address, uint64_t at_height) const {
+    std::shared_lock lock{mutex};
+    std::vector<std::optional<lifetime_row>> rows(currencies.size());
+    for (uint32_t c = 0; c < currencies.size(); c++) {
+        auto l = lifetime.lookup(lifetime_key{address, c}, at_height);
+        if (!l.known)
+            return std::nullopt;
+        rows[c] = std::move(l.row);
+    }
+    return make_currency_wallet_infos(address, at_height, rows);
+}
+
+std::pair<uint64_t, std::vector<RewardsDB::currency_wallet_info>> RewardsDB::currency_wallet_infos(
+        const eth::address& address) const {
+    std::shared_lock lock{mutex};
+    const auto h = lifetime.newest();
+    std::vector<std::optional<lifetime_row>> rows(currencies.size());
+    for (uint32_t c = 0; c < currencies.size(); c++)
+        rows[c] = current_row(lifetime, lifetime_key{address, c}, h);
+    return {h, make_currency_wallet_infos(address, h, rows)};
+}
+
+RewardsDB::all_accrued RewardsDB::all_accrued_values() const {
+    std::shared_lock lock{mutex};
+    all_accrued result;
+    result.height = lifetime.newest();
+    std::map<eth::address, std::vector<std::optional<lifetime_row>>> eth_rows;
+    // An OXEN address's rows: its batch balance, and (on localdev, after HF21) a SESH row
+    std::map<rewards_address, address_rows, rewards_address_less> oxen_rows;
+    lifetime.for_each(result.height, [&](const lifetime_key& key, const lifetime_row& row) {
+        if (const auto* eth = std::get_if<eth::address>(&key.address)) {
+            auto& r = eth_rows[*eth];
+            r.resize(currencies.size());
+            if (key.currency < r.size())
+                r[key.currency] = row;
+        } else if (key.currency == SESH_INDEX)
+            oxen_rows[key.address].lifetime = row;
+    });
+    oxen.for_each(result.height, [&](const rewards_address& addr, const oxen_row& row) {
+        oxen_rows[addr].oxen = row;
+    });
+    result.eth.reserve(eth_rows.size());
+    for (const auto& [addr, r] : eth_rows)
+        result.eth.emplace_back(addr, make_currency_wallet_infos(addr, result.height, r));
+    result.oxen.reserve(oxen_rows.size());
+    for (const auto& [addr, r] : oxen_rows)
+        result.oxen.emplace_back(
+                std::get<account_public_address>(addr), make_wallet_info(result.height, addr, r));
+    return result;
+}
+
+std::optional<std::vector<claim_balance>> RewardsDB::claim_balances(
+        const eth::address& address, uint64_t at_height) const {
+    std::shared_lock lock{mutex};
+    std::vector<claim_balance> result;
+    for (uint32_t c = 0; c < currencies.size(); c++) {
+        auto l = lifetime.lookup(lifetime_key{address, c}, at_height);
+        if (!l.known)
+            return std::nullopt;
+        if (!l.row)
+            continue;
+        if (auto amount = l.row->lifetime_unlocked_stakes + l.row->lifetime_rewards; amount > 0)
+            result.push_back({currencies[c].token, amount});
+    }
+    std::ranges::sort(result, [](const claim_balance& a, const claim_balance& b) {
+        return std::ranges::lexicographical_compare(a.token.data_, b.token.data_);
+    });
     return result;
 }
 
 accrued_rows RewardsDB::get_accrued_rows() const {
     std::shared_lock lock{mutex};
-    return history.snapshot_rows(history.newest());
+    return {lifetime.snapshot_rows(lifetime.newest()), oxen.snapshot_rows(oxen.newest())};
 }
 
 void RewardsDB::add_rewards(
@@ -1318,55 +1876,45 @@ void RewardsDB::add_rewards(
         throw std::logic_error{"Invalid SN reward distribution"};
     }
 
-    // Find out how much is due for the operator: fee_portions/PORTIONS * reward
+    constexpr reward_money zero{};
 
-    auto operator_fee = reward_money::from_intermediate(
-            mul128_div64(sn_info.portions_for_operator, milli_amount, old::STAKING_PORTIONS));
-
-    assert(sn_info.portions_for_operator <= old::STAKING_PORTIONS);
-    assert(operator_fee <= distribution_amount);
-
-    // NOTE: Localdev does not have a cryptonote->ETH address step, so, old pre-ETH SN nodes
-    // don't have an address assigned to it. This breaks tests that expect pre-ETH SN's to
-    // receive funds in order to proceed.
-    bool use_eth_address = hf_version >= hf::hf21_eth;
-    if (use_eth_address && nettype == network_type::LOCALDEV) {
-        if (!sn_info.operator_ethereum_address)
-            use_eth_address = false;
+    const auto recipients = reward_recipients(hf_version, nettype, sn_info);
+    // The calculation below gives a sole recipient exactly `distribution_amount` (the fee, plus a
+    // contributor share of req * (amount - fee) / req), so it is credited directly.
+    if (recipients.sole) {
+        assert(!recipients.eth || sn_info.contributors.size());
+        if (distribution_amount > zero)
+            payments[*recipients.sole].amount += distribution_amount;
+        return;
     }
 
-    constexpr reward_money zero{};
-    // Pay the operator fee to the operator
+    // Find out how much is due for the operator: fee_portions/PORTIONS * reward
+    static constexpr mul128_div64_by div_staking_portions{old::STAKING_PORTIONS};
+    auto operator_fee = reward_money::from_intermediate(div_staking_portions(
+            std::get<service_nodes::fee_portions>(sn_info.fee).portions, milli_amount));
+
+    assert(std::get<service_nodes::fee_portions>(sn_info.fee).portions <= old::STAKING_PORTIONS);
+    assert(operator_fee <= distribution_amount);
+
     if (operator_fee > zero) {
-        if (use_eth_address) {
-            assert(sn_info.contributors.size());  // NOTE: Be paranoid, check contributors size
-            eth::address fee_recipient = sn_info.contributors.size()
-                                               ? sn_info.contributors[0].ethereum_beneficiary
-                                               : sn_info.operator_ethereum_address;
-            payments[fee_recipient].amount += operator_fee;
-        } else {
-            payments[sn_info.operator_address].amount += operator_fee;
-        }
+        assert(!recipients.eth || sn_info.contributors.size());
+        payments[recipients.fee].amount += operator_fee;
     }
 
     // Pay the balance to all the contributors (including the operator again)
+    if (sn_info.contributors.empty())
+        return;
     uint64_t milli_post_fee_amt = *(distribution_amount - operator_fee).to_intermediate();
+    const uint64_t requirement = sn_info.staking_requirement.to_u64();
+    const auto& div_requirement =
+            requirement_divisors.try_emplace(requirement, requirement).first->second;
 
-    for (auto& contributor : sn_info.contributors) {
-        // This calculates:
+    for (size_t i = 0; i < sn_info.contributors.size(); i++) {
         // (contributor.amount / staking_requirement) * (distribution_amount - operator_fee)
-        // but using 128 bit integer math
-
         auto c_reward = reward_money::from_intermediate(
-                mul128_div64(contributor.amount, milli_post_fee_amt, sn_info.staking_requirement));
-
-        if (c_reward > zero) {
-            // NOTE: At minimum, when we parsed the contributor if no benficiary is set, it
-            // should be assigned to the ethereum address by default.
-            auto& balance = use_eth_address ? payments[contributor.ethereum_beneficiary]
-                                            : payments[contributor.address];
-            balance.amount += c_reward;
-        }
+                div_requirement(sn_info.contributors[i].amount.to_u64(), milli_post_fee_amt));
+        if (c_reward > zero)
+            payments[contributor_recipient(recipients, sn_info, i)].amount += c_reward;
     }
 }
 
@@ -1376,10 +1924,19 @@ void RewardsDB::reward_handler(
         const service_nodes::block_add_result& block_add) {
     assert(block.major_version >= hf::hf19_reward_batching);
 
+    if (block.major_version >= feature::WEIGHTED_REWARD_SPLIT) {
+        if (!block_add.reward_weights)
+            throw std::logic_error{"Internal error: no reward weights for an HF23 block"};
+        split_rewards(block.get_height(), block_add.payouts, *block_add.reward_weights);
+        add_stake_returns(delayed_payments_due(block.get_height()));
+        return;
+    }
+
     // From here on we calculate everything in milli-atomic OXEN/SESH (i.e. thousanths of an atomic
     // unit) so that our integer math has reduced loss from integer division.  Before HF22 that
-    // amount goes directly into the database, as of HF22 the final reward for each recipient gets
-    // truncated to an atomic unit.
+    // amount goes directly into the database; as of HF22 the final reward for each recipient gets
+    // rounded to the nearest atomic unit (so the block's credits can total slightly more than its
+    // reward).
     if (block.reward > std::numeric_limits<uint64_t>::max() / BATCH_REWARD_FACTOR)
         throw std::logic_error{"Reward distribution amount is too large"};
 
@@ -1431,79 +1988,128 @@ void RewardsDB::reward_handler(
     // Step 3: Iterate over the payable (active for >=24h) N service nodes and pay each node 1/N
     // fraction of the total block reward.
     reward_money per_sn_reward;
-    if (const auto N = block_add.payable_nodes_hf19_onwards.size())
+    if (const auto N = block_add.payable_nodes.size())
         per_sn_reward = block_reward / N;
 
-    for (const auto& node_pubkey : block_add.payable_nodes_hf19_onwards)
-        add_rewards(
-                block.major_version,
-                per_sn_reward,
-                *sn_state.service_nodes_infos.at(node_pubkey),
-                payments);
+    for (const auto& [pubkey, info] : block_add.payable_nodes)
+        add_rewards(block.major_version, per_sn_reward, *info, payments);
 
     auto delayed = delayed_payments_due(block.get_height());
     if (block.major_version >= hf::hf21_eth)
-        add_sn_rewards(block.major_version, std::move(delayed), false /*rewards_payment*/);
+        add_stake_returns(delayed);
     else
         assert(delayed.empty());  // There should be no delayed payments before HF21!
 
-    add_sn_rewards(block.major_version, std::move(payments), true /*rewards_payment*/);
+    // (The HF21 transition's credits, made through add_sn_rewards too, aren't the block's reward,
+    // and so aren't in its record.)
+    const auto credited = add_sn_rewards(block.major_version, payments);
+    if (block.major_version >= hf::hf21_eth)
+        set_pending_credited(SESH_INDEX, credited);
 }
 
-block_payments RewardsDB::get_delayed_payments() const {
-    block_payments result;
+void RewardsDB::split_rewards(
+        uint64_t block_height,
+        std::span<const oxen::uint128> payouts,
+        const reward_weights& weights) {
+    std::map<uint32_t, oxen::uint128> amounts;
+    for (uint32_t c = 0; c < payouts.size(); c++)
+        amounts[c] = payouts[c];
+    const auto hf23 = hard_fork_begins(nettype, feature::WEIGHTED_REWARD_SPLIT);
+    if (!hf23 || block_height < *hf23)
+        throw std::logic_error{"Internal error: HF23 reward split before HF23"};
+    amounts[FOLD_INDEX] += oxen::fold_base_emission(block_height - *hf23);
+    carry.for_each(height, [&amounts](const uint32_t& c, const oxen::uint128&) { amounts[c]; });
+
+    for (auto& [currency, amount] : amounts) {
+        amount += pending_carry(currency);
+        if (amount == 0)
+            continue;
+        if (amount < oxen::REWARD_SPLIT_MINIMUM) {
+            set_pending_carry(currency, amount);
+            continue;
+        }
+        oxen::uint128 credited;
+        for (const auto& [addr, weight] : weights) {
+            if (weight > REWARD_WEIGHT_WHOLE)
+                throw std::logic_error{"Internal error: a reward weight above the whole"};
+            const auto credit =
+                    weight == REWARD_WEIGHT_WHOLE ? amount : amount.mul_frac(weight.lo());
+            if (credit == 0)
+                continue;
+            pending_row(lifetime_key{addr, currency}).lifetime_rewards += credit;
+            credited += credit;
+        }
+        // The weights sum to at most the whole, so this can't happen; if it somehow did, the carry
+        // would wrap around.
+        assert(credited <= amount);
+        if (credited > amount)
+            throw std::logic_error{
+                    "Internal error: the reward split credited {} of {} in currency {}"_format(
+                            credited, amount, currency)};
+        set_pending_carry(currency, amount - credited);
+        set_pending_credited(currency, credited);
+    }
+}
+
+std::vector<delayed_payment> RewardsDB::get_delayed_payments() const {
+    std::vector<delayed_payment> result;
     std::shared_lock lock{mutex};
     for (const auto& d : delayed)
-        if (d.payout_height > history.newest())
-            add_delayed(result, d);
+        if (d.payout_height > lifetime.newest())
+            result.push_back(d);
     return result;
 }
 
-block_payments RewardsDB::get_delayed_payments(const eth::address& addr) const {
-    block_payments result;
+std::vector<delayed_payment> RewardsDB::get_delayed_payments(const eth::address& addr) const {
+    std::vector<delayed_payment> result;
     std::shared_lock lock{mutex};
     for (const auto& d : delayed)
-        if (d.addr == addr && d.payout_height > history.newest())
-            add_delayed(result, d);
+        if (d.addr == addr && d.payout_height > lifetime.newest())
+            result.push_back(d);
     return result;
 }
 
-block_payments RewardsDB::delayed_payments_due(uint64_t payout_height) const {
-    block_payments result;
+stake_returns RewardsDB::delayed_payments_due(uint64_t payout_height) const {
+    stake_returns result;
     for (const auto& d : delayed)
-        if (d.payout_height == payout_height)
-            add_delayed(result, d);
+        if (d.payout_height == payout_height) {
+            auto& r = result[lifetime_key{d.addr, d.currency}];
+            r.amount += d.amount;
+            r.liquidation += d.liquidation;
+        }
     return result;
+}
+
+uint32_t RewardsDB::stake_currency(const eth::address& staking_token) const {
+    if (!staking_token)
+        return SESH_INDEX;
+    for (uint32_t c = 0; c < currencies.size(); c++)
+        if (currencies[c].token == staking_token)
+            return c;
+    throw std::logic_error{
+            "Internal error: staking token {} isn't a reward currency"_format(staking_token)};
 }
 
 void RewardsDB::submit_stakes_metadata(const service_nodes::block_add_result& block_add) {
     // NOTE: Submit locked stakes.  New ETH addresses that are staking may not have a row yet if
     // it's their first time, because they haven't received rewards yet.
     for (const auto& stake : block_add.locked_stakes) {
-        assert(stake.amount.to_coin() > 0);
-
-#ifndef NDEBUG
-        auto wallet_info_before = make_wallet_info(height, stake.addr, pending_lookup(stake.addr));
-#endif
-
-        pending_row(stake.addr).lifetime_locked_stakes += stake.amount.to_db_atomic();
-
-#ifndef NDEBUG
-        // NOTE: Verify the operations did what we expected
-        auto wallet_info_after = make_wallet_info(height, stake.addr, pending_lookup(stake.addr));
-        assert(wallet_info_after.found);
+        assert(stake.amount > 0);
+        const lifetime_key key{stake.addr, stake_currency(stake.staking_token)};
+        auto& locked = pending_row(key).lifetime_locked_stakes;
+        [[maybe_unused]] const auto before = locked;
+        locked += stake.amount;
         log::trace(
                 logcat,
-                "SN contributor {} at height {} locked {} SESH ({} => {} total) into SN {}",
+                "SN contributor {} at height {} locked {} in currency {} ({} => {} total) into SN "
+                "{}",
                 log_addr{stake.addr},
                 height + 1,
                 stake.amount,
-                wallet_info_before.lifetime_locked_stakes,
-                wallet_info_after.lifetime_locked_stakes,
+                key.currency,
+                before,
+                locked,
                 stake.sn);
-        assert(wallet_info_before.locked_stakes.to_coin() + stake.amount.to_coin() ==
-               wallet_info_after.locked_stakes.to_coin());
-#endif
     }
 
     // NOTE: Submit purge stakes
@@ -1511,54 +2117,73 @@ void RewardsDB::submit_stakes_metadata(const service_nodes::block_add_result& bl
     // but _not_ in the contract). To account for this we need to undo the stakes we counted as
     // being locked up.
     for (const auto& purge : block_add.purged_stakes) {
-        assert(purge.amount.to_coin() > 0);
-
-        // NOTE: Verify remaining locked stakes don't go below 0
-        auto before = pending_lookup(purge.addr);
-        auto wallet_info_before = make_wallet_info(height, purge.addr, before);
-        assert(wallet_info_before.found);
-        if (wallet_info_before.locked_stakes < purge.amount) {
-            log::error(
-                    logcat,
-                    "Internal error: SN contributor ({}) purged more stake ({} SESH) than is "
-                    "available in their locked balance ({} SESH)",
-                    log_addr{purge.addr},
-                    purge.amount,
-                    wallet_info_before.lifetime_locked_stakes);
-            assert(wallet_info_before.locked_stakes >= purge.amount);
-        }
+        assert(purge.amount > 0);
+        const lifetime_key key{purge.addr, stake_currency(purge.staking_token)};
 
         // A purge of an address without a row has nothing to undo
-        if (!before)
+        const auto before = pending_lookup(key);
+        if (!before) {
+            log::error(
+                    logcat,
+                    "Internal error: SN contributor ({}) purged a stake ({} in currency {}) "
+                    "but has nothing locked",
+                    log_addr{purge.addr},
+                    purge.amount,
+                    key.currency);
             continue;
-        pending_row(purge.addr).lifetime_locked_stakes -= purge.amount.to_db_atomic();
+        }
+        if (locked_stakes(*before) < purge.amount)
+            log::error(
+                    logcat,
+                    "Internal error: SN contributor ({}) purged more stake ({} in currency {}) "
+                    "than is available in their locked balance ({})",
+                    log_addr{purge.addr},
+                    purge.amount,
+                    key.currency,
+                    locked_stakes(*before));
 
-#ifndef NDEBUG
-        // NOTE: Verify the operations did what we expected
-        auto wallet_info_after = make_wallet_info(height, purge.addr, pending_lookup(purge.addr));
-        assert(wallet_info_after.found);
+        // Can't go below zero: a purge of more than was ever locked (only possible through a bug)
+        // leaves nothing locked, and the block is still accepted.
+        auto& locked = pending_row(key).lifetime_locked_stakes;
+        if (purge.amount > locked) {
+            log::error(
+                    logcat,
+                    "Internal error: purging {} from the lifetime_locked_stakes of {} in currency "
+                    "{}, which is only {}; leaving it at 0",
+                    purge.amount,
+                    log_addr{purge.addr},
+                    key.currency,
+                    locked);
+            locked = 0;
+        } else
+            locked -= purge.amount;
         log::trace(
                 logcat,
-                "SN contributor {} at height {} purged {} SESH ({} => {} total) into SN {}",
+                "SN contributor {} at height {} purged {} in currency {} ({} => {} total) from SN "
+                "{}",
                 log_addr{purge.addr},
                 height + 1,
                 purge.amount,
-                wallet_info_before.locked_stakes,
-                wallet_info_after.locked_stakes,
+                key.currency,
+                before->lifetime_locked_stakes,
+                locked,
                 purge.sn);
-#endif
     }
 }
 
 void RewardsDB::clear_accrued_rewards() {
-    update_pending_rows([](accrued_row&) { return false; });
+    update_pending_rows([](lifetime_row&) { return false; });
+    update_pending_rows([](oxen_row&) { return false; });
 }
 
 void RewardsDB::convert_hf22() {
     log::debug(logcat, "Converting accrued values to atomic SESH");
-    update_pending_rows([](accrued_row& row) {
+    update_pending_rows([](lifetime_row& row) {
+        row.lifetime_rewards = row.lifetime_rewards / BATCH_REWARD_FACTOR;
+        return true;
+    });
+    update_pending_rows([](oxen_row& row) {
         row.amount /= BATCH_REWARD_FACTOR;
-        row.lifetime_rewards /= BATCH_REWARD_FACTOR;
         return true;
     });
 }
@@ -1578,7 +2203,11 @@ bool RewardsDB::add_block(
         // was reset or detached to), and so do the rewards, which move in lock-step with it.
         pending.reset();
         std::unique_lock lock{mutex};
-        history.reset(block_height, {});
+        lifetime.reset(block_height, {});
+        oxen.reset(block_height, {});
+        carry.reset(block_height, {});
+        credits.reset(block_height, {});
+        credited_from = block_height + 1;
         delayed.clear();
         height = block_height;
         return true;
@@ -1634,6 +2263,17 @@ bool RewardsDB::add_block(
         }
 
         add_delayed_payments(block_add.exited_stakes, block_height);
+        // A passing vote for a token that isn't a currency creates it, at the next index; of
+        // several for one token passing together, the first does.
+        for (const auto& vote : block_add.passed_votes) {
+            auto is_vote_token = [&](const auto& c) { return c.token == vote.token; };
+            if (std::ranges::any_of(currencies, is_vote_token) ||
+                (pending && std::ranges::any_of(pending->currencies, is_vote_token)))
+                continue;
+            if (!pending)
+                pending.emplace();
+            pending->currencies.push_back({vote.token, block_height});
+        }
         publish_block(rescan, active_tx);
     } catch (std::exception& e) {
         pending.reset();
@@ -1653,47 +2293,84 @@ void RewardsDB::publish_block(
     const uint64_t block_height = height + 1;
     pending_block changes = pending ? std::move(*pending) : pending_block{};
     pending.reset();
-    for (const auto& [addr, row] : changes.accrued)
+    for (const auto& [addr, row] : changes.oxen)
         if (row && row->amount < 0)
             throw std::runtime_error{
                     "Accrued amount of {} would become negative"_format(log_addr{addr, nettype})};
 
+    // Every block's credits replace the previous block's, rather than carrying forward from it.
+    carry_changes credited_changes;
+    credits.for_each(height, [&](const uint32_t& c, const oxen::uint128&) {
+        credited_changes[c] = std::nullopt;
+    });
+    for (const auto& [c, amount] : changes.credited)
+        credited_changes[c] = amount == 0 ? std::nullopt : std::optional{amount};
+
     {
         std::unique_lock lock{mutex};
-        history.advance(block_height, changes.accrued);
+        lifetime.advance(block_height, changes.lifetime);
+        oxen.advance(block_height, changes.oxen);
+        carry.advance(block_height, changes.carry);
+        credits.advance(block_height, credited_changes);
         delayed.insert(delayed.end(), changes.delayed.begin(), changes.delayed.end());
-        std::erase_if(delayed, [oldest = history.oldest()](const auto& d) {
+        std::erase_if(delayed, [oldest = lifetime.oldest()](const auto& d) {
             return d.payout_height <= oldest;
         });
+        currencies.insert(currencies.end(), changes.currencies.begin(), changes.currencies.end());
         height = block_height;
     }
 
     bool snapshot = wants_snapshot(block_height, rescan);
-    if (!snapshot && changes.delayed.empty())
+    std::vector<block_reward_record> record;
+    if (full_history && is_hard_fork_at_least(nettype, hf::hf21_eth, block_height))
+        record = record_in_memory(block_height);
+    if (!snapshot && changes.delayed.empty() && changes.currencies.empty() && record.empty())
         return;
     try {
         auto conn = db.conn();
         atomic_write write{conn, active_tx, "rewards_add_block"};
+        for (size_t i = 0, first = currencies.size() - changes.currencies.size();
+             i < changes.currencies.size();
+             i++)
+            conn.prepared_exec(
+                    "INSERT INTO currencies (id, address, height) VALUES (?, ?, ?)",
+                    as_i64(first + i),
+                    span_guts(changes.currencies[i].token),
+                    as_i64(changes.currencies[i].height));
         for (const auto& d : changes.delayed)
             conn.prepared_exec(
-                    "INSERT INTO delayed_payments (eth_address, amount, liquidation_amount,"
+                    "INSERT INTO delayed_payments (address, currency, amount, liquidation_amount,"
                     " payout_height, height, block_height, block_tx_index, contributor_index)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    span_guts(d.addr),
-                    d.amount,
-                    d.liquidation,
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    address_id(conn, span_guts(d.addr)),
+                    d.currency,
+                    oxen::to_be_minimal(d.amount).span(),
+                    oxen::to_be_minimal(d.liquidation).span(),
                     as_i64(d.payout_height),
                     as_i64(d.height),
                     d.block_height,
                     d.block_tx_index,
                     d.contributor_index);
+        for (const auto& r : record)
+            conn.prepared_exec(
+                    "INSERT INTO rewards_block (height, currency, credited, carried)"
+                    " VALUES (?, ?, ?, ?)",
+                    as_i64(block_height),
+                    r.currency,
+                    oxen::to_be_minimal(r.credited).span(),
+                    oxen::to_be_minimal(r.carried).span());
         if (snapshot)
             write_snapshot(conn, block_height);
         write.commit();
     } catch (...) {
         std::unique_lock lock{mutex};
-        history.rewind(block_height - 1);
+        lifetime.rewind(block_height - 1);
+        oxen.rewind(block_height - 1);
+        carry.rewind(block_height - 1);
+        credits.rewind(block_height - 1);
         std::erase_if(delayed, [block_height](const auto& d) { return d.height == block_height; });
+        std::erase_if(
+                currencies, [block_height](const auto& c) { return c.height == block_height; });
         height = block_height - 1;
         throw;
     }
@@ -1735,8 +2412,9 @@ void RewardsDB::add_delayed_payments(
         assert(payout_height > at_height);
         pending->delayed.push_back(
                 {.addr = payment.addr,
-                 .amount = payment.amount.to_db_atomic(),
-                 .liquidation = payment.liquidation.to_db_atomic(),
+                 .currency = stake_currency(payment.staking_token),
+                 .amount = payment.amount,
+                 .liquidation = payment.liquidation,
                  .payout_height = payout_height,
                  .height = at_height,
                  .block_height = payment.block_height,
@@ -1750,7 +2428,7 @@ bool RewardsDB::wants_snapshot(
     const auto& netconf = get_config(nettype);
     const bool grid = h % service_nodes::STATE_SNAPSHOT_INTERVAL == 0;
     const bool archive = !kept_history && h % netconf.HISTORY_ARCHIVE_INTERVAL == 0;
-    if (!rescan)
+    if (!rescan || full_history)
         return grid || archive;
 
     // A rescan doesn't write the snapshots that the retention rules would delete again before it
@@ -1766,36 +2444,55 @@ bool RewardsDB::wants_snapshot(
 void RewardsDB::write_snapshot(Connection& conn, uint64_t h) {
     conn.prepared_exec("DELETE FROM rewards_snapshot_heights WHERE height = ?", as_i64(h));
     conn.prepared_exec("INSERT INTO rewards_snapshot_heights (height) VALUES (?)", as_i64(h));
-    for (const auto& [addr, row] : history.snapshot_rows(h))
+    for (const auto& [addr, row] : oxen.snapshot_rows(h))
         conn.prepared_exec(
-                "INSERT INTO rewards_snapshots (height, {}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"_format(
-                        BATCHED_PAYMENTS_COLS),
+                "INSERT INTO rewards_snapshots_oxen (height, address, amount, payout_offset)"
+                " VALUES (?, ?, ?, ?)",
                 as_i64(h),
                 address_bytes(addr),
                 row.amount,
-                row.payout_offset,
-                row.lifetime_locked_stakes,
-                row.lifetime_unlocked_stakes,
-                row.lifetime_liquidated_stakes,
-                row.lifetime_rewards);
-
-    // The retention rules (see RewardsDB, and kept_history)
-    const auto& netconf = get_config(nettype);
-    if (kept_history) {
-        if (const uint64_t window = history_window(nettype, kept_history, h + 1); h + 1 > window)
-            conn.prepared_exec(
-                    "DELETE FROM rewards_snapshot_heights WHERE height < ?",
-                    as_i64(h + 1 - window));
-    } else if (
-            auto third_newest =
-                    conn.prepared_maybe_get<int64_t>("SELECT height FROM rewards_snapshot_heights"
-                                                     " ORDER BY height DESC LIMIT 1 OFFSET 2"))
+                row.payout_offset);
+    for (const auto& [key, row] : lifetime.snapshot_rows(h))
         conn.prepared_exec(
-                "DELETE FROM rewards_snapshot_heights WHERE height < ?"
-                " AND NOT (height % ? = 0 AND height >= ?)",
-                *third_newest,
-                as_i64(netconf.HISTORY_ARCHIVE_INTERVAL),
-                as_i64(service_nodes::oldest_retained_archive(netconf, h)));
+                "INSERT INTO rewards_snapshots (height, address, currency, lifetime_locked_stakes,"
+                " lifetime_unlocked_stakes, lifetime_liquidated_stakes, lifetime_rewards)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                as_i64(h),
+                address_id(conn, address_bytes(key.address)),
+                key.currency,
+                oxen::to_be_minimal(row.lifetime_locked_stakes).span(),
+                oxen::to_be_minimal(row.lifetime_unlocked_stakes).span(),
+                oxen::to_be_minimal(row.lifetime_liquidated_stakes).span(),
+                oxen::to_be_minimal(row.lifetime_rewards).span());
+    for (const auto& [currency, amount] : carry.snapshot_rows(h))
+        conn.prepared_exec(
+                "INSERT INTO rewards_carry (height, currency, amount) VALUES (?, ?, ?)",
+                as_i64(h),
+                currency,
+                oxen::to_be_minimal(amount).span());
+
+    // The retention rules (see RewardsDB, kept_history and full_history)
+    if (!full_history) {
+        const auto& netconf = get_config(nettype);
+        if (kept_history) {
+            if (const uint64_t window = history_window(nettype, kept_history, h + 1);
+                h + 1 > window)
+                conn.prepared_exec(
+                        "DELETE FROM rewards_snapshot_heights WHERE height < ?",
+                        as_i64(h + 1 - window));
+        } else if (
+                auto third_newest = conn.prepared_maybe_get<int64_t>(
+                        "SELECT height FROM rewards_snapshot_heights"
+                        " ORDER BY height DESC LIMIT 1 OFFSET 2"))
+            conn.prepared_exec(
+                    "DELETE FROM rewards_snapshot_heights WHERE height < ?"
+                    " AND NOT (height % ? = 0 AND height >= ?)",
+                    *third_newest,
+                    as_i64(netconf.HISTORY_ARCHIVE_INTERVAL),
+                    as_i64(service_nodes::oldest_retained_archive(netconf, h)));
+        // A node that kept the full history before keeps none of it now
+        conn.prepared_exec("DELETE FROM rewards_block WHERE height < ?", as_i64(lifetime.oldest()));
+    }
     conn.prepared_exec(
             "DELETE FROM delayed_payments"
             " WHERE payout_height <= (SELECT MIN(height) FROM rewards_snapshot_heights)");
@@ -1868,7 +2565,8 @@ bool RewardsDB::save_payments(
     log::trace(logcat, "RewardsDB::{}", __func__);
 
     for (const auto& payment : paid_amounts) {
-        if (auto row = pending_lookup(payment.address)) {
+        const rewards_address addr = payment.address;
+        if (auto row = pending_lookup(addr)) {
             // Truncate the thousanths amount to an atomic OXEN:
             // Hard-code hf20 here because this code only runs in HF20 and earlier (and
             // from_db_amount is the same for everything <= 21).
@@ -1885,7 +2583,7 @@ bool RewardsDB::save_payments(
                 return false;
             }
 
-            pending_row(payment.address).amount -=
+            pending_row(addr, row->payout_offset).amount -=
                     payment.amount.to_db_amount(hf::hf20_eth_transition);
         } else {
             // This shouldn't occur: we validate payout addresses much earlier in the block
@@ -1912,15 +2610,15 @@ bool RewardsDB::save_payments(
     // if payouts are being done with SESH rewards.
     if (paid_amounts.size()) {
         std::vector<rewards_address> zeroed;
-        history.for_each(height, [&](const auto& addr, const auto& row) {
-            if (row.amount == 0 && !pending->accrued.count(addr))
+        oxen.for_each(height, [&](const auto& addr, const auto& row) {
+            if (row.amount == 0 && !pending->oxen.count(addr))
                 zeroed.push_back(addr);
         });
-        for (auto& [addr, row] : pending->accrued)
+        for (auto& [addr, row] : pending->oxen)
             if (row && row->amount == 0)
                 row.reset();
         for (const auto& addr : zeroed)
-            pending->accrued[addr] = std::nullopt;
+            pending->oxen[addr] = std::nullopt;
     }
     return true;
 }
@@ -1983,15 +2681,17 @@ std::optional<uint64_t> RewardsDB::fixup(bool recheck, SQLite::Transaction* acti
                     "INSERT INTO rewards_snapshot_heights (height) VALUES (?)", snapshots::height);
             for (auto& r : snapshots::batched_payments)
                 conn.prepared_exec(
-                        "INSERT INTO rewards_snapshots (height, {}) VALUES (?, ?, ?, NULL, ?, ?, ?, ?)"_format(
-                                BATCHED_PAYMENTS_COLS),
+                        "INSERT INTO rewards_snapshots (height, address, currency,"
+                        " lifetime_locked_stakes, lifetime_unlocked_stakes,"
+                        " lifetime_liquidated_stakes, lifetime_rewards)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
                         snapshots::height,
-                        span_guts(r.addr),
-                        r.amount,
-                        r.lifetime_locked_stakes,
-                        r.lifetime_unlocked_stakes,
-                        r.lifetime_liquidated_stakes,
-                        r.lifetime_rewards);
+                        address_id(conn, span_guts(r.addr)),
+                        SESH_INDEX,
+                        oxen::to_be_minimal(oxen::uint128{r.lifetime_locked_stakes}).span(),
+                        oxen::to_be_minimal(oxen::uint128{r.lifetime_unlocked_stakes}).span(),
+                        oxen::to_be_minimal(oxen::uint128{r.lifetime_liquidated_stakes}).span(),
+                        oxen::to_be_minimal(oxen::uint128{r.lifetime_rewards}).span());
             log::warning(logcat, "Loaded reward archive snapshot for height {}", snapshots::height);
         }
 

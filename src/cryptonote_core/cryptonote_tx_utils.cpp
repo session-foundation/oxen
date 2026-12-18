@@ -37,9 +37,9 @@
 
 #include "blockchain.h"
 #include "common/apply_permutation.h"
+#include "common/uint128.h"
 #include "crypto/crypto.h"
 #include "crypto/hash.h"
-#include "crypto/int-util.h"
 #include "cryptonote_basic/cryptonote_format_utils.h"
 #include "cryptonote_basic/miner.h"
 #include "cryptonote_basic/tx_extra.h"
@@ -240,7 +240,7 @@ uint64_t service_node_reward_formula(uint64_t base_reward, hf hard_fork_version)
 }
 
 uint64_t get_portion_of_reward(uint64_t portions, uint64_t total_service_node_reward) {
-    return mul128_div64(total_service_node_reward, portions, old::STAKING_PORTIONS);
+    return (oxen::uint128{total_service_node_reward} * portions / old::STAKING_PORTIONS).to_u64();
 }
 
 std::vector<uint64_t> distribute_reward_by_portions(
@@ -315,6 +315,7 @@ std::pair<bool, uint64_t> construct_miner_tx(
     add_service_node_winner_to_tx_extra(tx.extra, miner_tx_context.block_leader.key);
 
     oxen_block_reward_context block_reward_context = {};
+    block_reward_context.nettype = miner_tx_context.nettype;
     block_reward_context.fee = fee;
     block_reward_context.height = height;
     block_reward_context.block_leader_payouts = miner_tx_context.block_leader.payouts;
@@ -558,7 +559,12 @@ std::pair<bool, uint64_t> construct_miner_tx(
     }
 
     uint64_t expected_amount;
-    if (hard_fork_version <= hf::hf15_ons) {
+    if (hard_fork_version >= hf::hf19_reward_batching)
+        expected_amount = total_sn_rewards;
+    else if (hard_fork_version > hf::hf15_ons)
+        expected_amount = reward_parts.base_miner + reward_parts.miner_fee +
+                          reward_parts.service_node_total + reward_parts.governance_paid;
+    else {
         // NOTE: Use the amount actually paid out when we split the service node
         // reward (across up to 4 recipients) which may actually pay out less than
         // the total reward allocated for Service Nodes (due to remainder from
@@ -569,11 +575,7 @@ std::pair<bool, uint64_t> construct_miner_tx(
         for (const auto& [type, address, amount] : rewards)
             if (type == reward_type::snode)
                 expected_amount += amount;
-    } else if (hard_fork_version < hf::hf19_reward_batching)
-        expected_amount = reward_parts.base_miner + reward_parts.miner_fee +
-                          reward_parts.service_node_total + reward_parts.governance_paid;
-    else
-        expected_amount = total_sn_rewards;
+    }
 
     if (summary_amounts != expected_amount) {
         log::error(
@@ -619,6 +621,7 @@ bool get_oxen_block_reward(
     result = {};
     uint64_t base_reward, base_reward_unpenalized;
     if (!get_base_block_reward(
+                oxen_context.nettype,
                 current_block_weight,
                 already_generated_coins,
                 base_reward,
@@ -657,17 +660,7 @@ bool get_oxen_block_reward(
 
     uint64_t const service_node_reward =
             service_node_reward_formula(result.original_base_reward, hard_fork_version);
-    if (hard_fork_version < hf::hf16_pulse) {
-        result.service_node_total =
-                calculate_sum_of_portions(oxen_context.block_leader_payouts, service_node_reward);
-
-        // The base_miner amount is everything left in the base reward after subtracting off the
-        // service node and governance fee amounts (the due amount in the latter case). (Any penalty
-        // for exceeding the block limit is already removed from base_reward).
-        uint64_t non_miner_amounts = result.governance_due + result.service_node_total;
-        result.base_miner = base_reward > non_miner_amounts ? base_reward - non_miner_amounts : 0;
-        result.miner_fee = oxen_context.fee;
-    } else {
+    if (hard_fork_version >= hf::hf16_pulse) {
         result.service_node_total = service_node_reward;
 
         uint64_t const penalty = base_reward_unpenalized - base_reward;
@@ -696,6 +689,16 @@ bool get_oxen_block_reward(
                         cryptonote::print_money(remainder));
             return false;
         }
+    } else {
+        result.service_node_total =
+                calculate_sum_of_portions(oxen_context.block_leader_payouts, service_node_reward);
+
+        // The base_miner amount is everything left in the base reward after subtracting off the
+        // service node and governance fee amounts (the due amount in the latter case). (Any penalty
+        // for exceeding the block limit is already removed from base_reward).
+        uint64_t non_miner_amounts = result.governance_due + result.service_node_total;
+        result.base_miner = base_reward > non_miner_amounts ? base_reward - non_miner_amounts : 0;
+        result.miner_fee = oxen_context.fee;
     }
 
     return true;
@@ -1333,9 +1336,9 @@ crypto::hash get_altblock_longhash(
         const block& b,
         uint64_t height) {
     crypto::hash result = {};
-    if (nettype == network_type::FAKECHAIN || b.major_version < hf::hf12_checkpointing) {
-        result = get_block_longhash(nettype, randomx_context, b, height, 0);
-    } else {
+    const bool use_randomx =
+            nettype != network_type::FAKECHAIN && b.major_version >= hf::hf12_checkpointing;
+    if (use_randomx) {
         std::string bd = get_block_hashing_blob(b);
         rx_slow_hash(
                 randomx_context.current_blockchain_height,
@@ -1346,6 +1349,8 @@ crypto::hash get_altblock_longhash(
                 result.data(),
                 0,
                 1);
+    } else {
+        result = get_block_longhash(nettype, randomx_context, b, height, 0);
     }
 
     return result;

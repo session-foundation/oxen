@@ -104,6 +104,28 @@ inline constexpr int ETH_L2_DEFAULT_CHECK_THRESHOLD = 120;
 // the last L2_REWARD_CONSENSUS_BLOCKS blocks is used for the block reward.
 inline constexpr uint64_t L2_REWARD_CONSENSUS_BLOCKS = 15;
 
+// The weight of a full vote in the tallies of L2 state changes and pool rate votes: that of a
+// mined block or a round 0 pulse block.  A pulse block of round R (R = 0 being the initial quorum)
+// votes with this divided by R+1.
+//
+// The value is the smallest number divisible by all integers from 1 to 10, so that there is no
+// integer precision loss in the votes of the first 10 quorum rounds.  (It could go higher --
+// 219060189739591200 is divisible by all integers up to 42 without leading to overflow -- but that
+// increases serialized size, and some small precision loss in backup quorum votes, especially
+// beyond the first few rounds, doesn't matter much.)
+inline constexpr uint32_t L2_VOTE_FULL_SCORE = 2 * 3 * 2 * 5 * 7 * 2 * 3;
+
+// A reward currency's consensus index (see the `currencies` table): SESH is 0, FOLD 1.
+inline constexpr uint32_t SESH_INDEX = 0;
+inline constexpr uint32_t FOLD_INDEX = 1;
+
+// For this long from the first HF23 block, SESH reads as 0 whatever the pool reports, and no pool
+// rate vote for it is valid: a stop-gap against a vote bringing SESH rewards back should they not
+// be disabled in the pool at HF23 as intended, long enough for a problem that takes a while to
+// resolve.  It ends only so that a pool still not fixed by then makes itself obvious.  The same on
+// every network (the test networks test with other currencies): see SESH_OVERRIDE_BLOCKS.
+inline constexpr auto SESH_OVERRIDE_DURATION = 180 * 24h;
+
 // The maximum relative increase in l2_reward allowed from one block to the next.  If the true
 // l2_reward of a block is higher than this (relative to the previous block) then this cap applies
 // to the value broadcast to the blockchain.  The value is the denominator, N, that determines the
@@ -244,7 +266,7 @@ enum class hf : uint8_t {
     hf20_eth_transition,  // Temp period: registrations disabled, BLS pubkeys in proofs
     hf21_eth,             // Full transition: registrations from ETH
     hf22_eth_fixup,       // Re-enforce BLS in proofs, fixup reward payments
-    hf23_larger_pulse,    // Increases pulse quorum size; consensus decomm/dereg
+    hf23_fold,            // FOLD, multi-currency rewards, larger pulse, consensus decomm/dereg
 
     _next,
     none = 0
@@ -280,7 +302,31 @@ namespace feature {
     constexpr auto ETH_TRANSITION = hf::hf20_eth_transition;
     constexpr auto ETH_BLS = hf::hf21_eth;
     constexpr auto SN_PK_IS_ED25519 = hf::hf21_eth;
-    constexpr auto CONCENSUS_DEREG_CHECK = hf::hf23_larger_pulse;
+    constexpr auto CONCENSUS_DEREG_CHECK = hf::hf23_fold;
+    // Registration policy (stake amounts, contributor count, operator share, the staking
+    // requirement itself) lives only in the contract: oxend takes a node's staking requirement
+    // from its contributions and no longer tracks the network-wide requirement.
+    constexpr auto CONTRACT_REGISTRATION_POLICY = hf::hf23_fold;
+    // The reward split by precomputed wallet weights, in every reward currency, with carry-forward
+    constexpr auto WEIGHTED_REWARD_SPLIT = hf::hf23_fold;
+    // Operator fees in basis points (out of STAKING_FEE_BASIS) rather than old::STAKING_PORTIONS
+    constexpr auto OPERATOR_FEE_BASIS_POINTS = hf::hf23_fold;
+    // Every reward currency's rate in every block header (l2_rates), from which the reward split
+    // pays each currency
+    constexpr auto CURRENCY_RATES = hf::hf23_fold;
+    // Registrations that name the token that they are staked in (NewServiceNodeV3), and every
+    // service node's stake currency recorded by its token address
+    constexpr auto STAKE_CURRENCIES = hf::hf23_fold;
+    // Uptime proofs always carry the service node's BLS12-381 pubkey together with Ed25519 and
+    // BLS12-381 signatures inside the proof dict.  From this hard fork those inner signatures are
+    // required and are the only signatures on a proof: the separate Ed25519 signature of the proof
+    // hash in the p2p message must be omitted.  Before it, they are optional on receipt and the
+    // separate signature is still required, because nodes that have not upgraded verify only that.
+    constexpr auto PROOF_BLS381 = hf::hf23_fold;
+    // The transaction types of the L2 events of the rewards contract's switch from BN254 to
+    // BLS12-381 keys, and of the events that replace the BN254-keyed ones after it (see
+    // eth::event::NewServiceNodeV3 and the events after it), are valid from this hard fork.
+    constexpr auto BLS381_EVENTS = hf::hf23_fold;
 }  // namespace feature
 
 enum class network_type : uint8_t {

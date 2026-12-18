@@ -9,7 +9,7 @@ namespace cryptonote {
 
 namespace config {
     inline constexpr auto L2_BLOCK_TIME = 250ms;
-}
+}  // namespace config
 
 struct network_config final {
     // The network type of this config.
@@ -181,6 +181,9 @@ struct network_config final {
     const uint32_t ETHEREUM_CHAIN_ID;
     const std::string_view ETHEREUM_REWARDS_CONTRACT;
     const std::string_view ETHEREUM_POOL_CONTRACT;
+    // The token addresses of the SESH and FOLD reward currencies.
+    const std::string_view ETHEREUM_SESH_TOKEN;
+    const std::string_view ETHEREUM_FOLD_TOKEN;
 
     // How frequently the reward rate gets recomputed for inclusion into Oxen blocks.  An Oxen block
     // that has a l2_height of x must include the reward computed at the highest block height <= x
@@ -192,6 +195,16 @@ struct network_config final {
     // height for state change inclusions when building pulse blocks (so that we don't send things
     // that are too new that other nodes might not know about yet).
     const uint64_t L2_TRACKER_SAFE_BLOCKS;
+
+    // The furthest behind a pulse validator's own safe L2 height (see L2_TRACKER_SAFE_BLOCKS) that
+    // a block's l2_height may be before the validator refuses to sign the block.  Defaults to twice
+    // L2_TRACKER_SAFE_BLOCKS; a network may override it.
+    const uint64_t L2_MAX_PRODUCER_LAG_BLOCKS = 2 * L2_TRACKER_SAFE_BLOCKS;
+
+    // From HF23, a block producer proposes a pool rate vote for a currency when the pool's reading
+    // differs from the currency's rate by more than this many basis points of it (see
+    // cryptonote::rate_context::proposals).  Policy, not consensus; at most 10,000.
+    const uint32_t POOL_RATE_VOTE_TRIGGER_BP = 30;
 
     // Fetch the list of all contract nodes to perform a sync check of contract/oxen chain node
     // lists at every L2 height divisible by this number.

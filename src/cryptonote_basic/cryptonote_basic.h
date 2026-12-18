@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "common/format.h"
+#include "common/uint128.h"
 #include "crypto/crypto.h"
 #include "crypto/hash.h"
 #include "cryptonote_config.h"
@@ -454,6 +455,8 @@ struct block_header {
     // HF21 - the current SESH per-block reward rate, with various rules imposed upon how it
     //        can change from one block to the next.  This value is implicitly determined by the
     //        l2_reward value published in recent blocks.
+    // HF23 - not part of the block: each currency's payout comes from the l2_rates of the blocks
+    //        before it (see cryptonote::pool_rewards).
     //
     // Note that this value is technically redundant for any of these HF versions (it can be
     // computed separately) but serializing it helps ensure that the network is in complete
@@ -483,12 +486,21 @@ struct block_header {
     // value can increase from one block to the next; thus sudden shifts in the pool balance can
     // take time to be fully reflected here, during which this value increases slowly towards the
     // appropriate value, but a compromised quorum is unable to noticeably affect the reward rate.
+    // HF21 and HF22 only: from HF23, l2_rates replaces it.
     uint64_t l2_reward = 0;
+
+    // HF23+: the reward rate (per block, in the currency's atomic units) of every reward currency,
+    // by currency index: one entry for each currency that exists as of this block.
+    std::vector<oxen::uint128> l2_rates;
 
     // vector of L2 state changes for L2 state change transactions that are still unconfirmed in
     // this block.  true = vote for confirmation, false = vote for rejection.  Votes are sorted by
     // the hash of any unconfirmed transactions for this block height.
     std::vector<bool> l2_votes;
+
+    // HF23+: votes on the pool rate votes that are still pending in this block, as l2_votes does
+    // for L2 state changes.
+    std::vector<bool> l2_rate_votes;
 };
 
 struct block : public block_header {
@@ -543,20 +555,26 @@ void serialize_object(Archive& ar, block_header& b) {
         // From HF23 we encode the bitset as a varint; in earlier HFs its a fixed-width 16-bit
         // little-endian blob, and we select between the two by serializing either the actual
         // pulse_header reference (new) or the pulse_header_base base class reference (old).
-        if (b.major_version >= hf::hf23_larger_pulse)
+        if (b.major_version >= hf::hf23_fold)
             field(ar, "pulse", b.pulse);
         else
             field(ar, "pulse", static_cast<pulse_header_base&>(b.pulse));
     }
     if (b.major_version >= feature::ETH_TRANSITION) {
-        field_varint(ar, "reward", b.reward);
+        if (b.major_version < feature::CURRENCY_RATES)
+            field_varint(ar, "reward", b.reward);
         field(ar, "sn_winner_tail", b.sn_winner_tail);
     }
     if (b.major_version >= feature::ETH_BLS) {
         field_varint(ar, "height", b._height);
         field_varint(ar, "l2_height", b.l2_height);
-        field_varint(ar, "l2_reward", b.l2_reward);
+        if (b.major_version >= feature::CURRENCY_RATES)
+            field(ar, "l2_rates", b.l2_rates);
+        else
+            field_varint(ar, "l2_reward", b.l2_reward);
         field(ar, "l2_votes", b.l2_votes);
+        if (b.major_version >= feature::CURRENCY_RATES)
+            field(ar, "l2_rate_votes", b.l2_rate_votes);
     }
 }
 
@@ -708,7 +726,13 @@ inline txversion transaction_prefix::get_max_version_for_hf(hf hf_version) {
 
 constexpr txtype transaction_prefix::get_max_type_for_hf(hf hf_version) {
     txtype result = txtype::standard;
-    if (hf_version >= cryptonote::feature::ETH_BLS)
+    // One threshold for every type after ethereum_new_service_node_v2
+    static_assert(
+            cryptonote::feature::BLS381_EVENTS == cryptonote::feature::STAKE_CURRENCIES &&
+            cryptonote::feature::BLS381_EVENTS == cryptonote::feature::CURRENCY_RATES);
+    if (hf_version >= cryptonote::feature::BLS381_EVENTS)
+        result = txtype::ethereum_pool_rate_vote;
+    else if (hf_version >= cryptonote::feature::ETH_BLS)
         result = txtype::ethereum_new_service_node_v2;
     else if (hf_version >= hf::hf15_ons)
         result = txtype::oxen_name_system;

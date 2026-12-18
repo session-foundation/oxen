@@ -39,7 +39,7 @@
 #include <fstream>
 
 #include "common/guts.h"
-#include "crypto/int-util.h"
+#include "common/uint128.h"
 #include "common/string_util.h"
 #include "common/varint.h"
 #include "common/median.h"
@@ -301,7 +301,7 @@ void oxen_chain_generator::add_n_blocks(int n)
 
 bool oxen_chain_generator::add_blocks_until_next_checkpointable_height()
 {
-  if (top().service_node_state.active_service_nodes_infos().size() < service_nodes::CHECKPOINT_QUORUM_SIZE)
+  if (top().service_node_state.active_service_nodes_infos(hardfork()).size() < service_nodes::CHECKPOINT_QUORUM_SIZE)
     return false;
 
   // NOTE: Add blocks until we get to the first height that has a checkpointing
@@ -484,11 +484,11 @@ oxen_chain_generator::create_registration_tx(const cryptonote::account_base& src
     reg.uses_portions = true;
     reg.hf = time(nullptr) + tools::to_seconds(cryptonote::old::STAKING_AUTHORIZATION_EXPIRATION_WINDOW);
     assert(reg.fee <= cryptonote::STAKING_FEE_BASIS);
-    reg.fee = mul128_div64(reg.fee, cryptonote::old::STAKING_PORTIONS, cryptonote::STAKING_FEE_BASIS);
+    reg.fee = (oxen::uint128{reg.fee} * cryptonote::old::STAKING_PORTIONS / cryptonote::STAKING_FEE_BASIS).to_u64();
     uint64_t total = 0;
     for (auto& [contrib, amount] : reg.reserved) {
       assert(amount <= staking_requirement);
-      amount = mul128_div64(amount, cryptonote::old::STAKING_PORTIONS, staking_requirement);
+      amount = (oxen::uint128{amount} * cryptonote::old::STAKING_PORTIONS / staking_requirement).to_u64();
       total += amount;
     }
 
@@ -957,7 +957,7 @@ oxen_blockchain_entry oxen_chain_generator::create_genesis_block(const cryptonot
   fill_nonce_with_oxen_generator(this, blk, TEST_DEFAULT_DIFFICULTY, height);
   result.block_weight = get_transaction_weight(blk.miner_tx);
   uint64_t block_reward, block_reward_unpenalized;
-  cryptonote::get_base_block_reward(result.block_weight, 0 /*already_generated_coins*/, block_reward, block_reward_unpenalized, hf_version_, height);
+  cryptonote::get_base_block_reward(cryptonote::network_type::FAKECHAIN, result.block_weight, 0 /*already_generated_coins*/, block_reward, block_reward_unpenalized, hf_version_, height);
   result.already_generated_coins = block_reward;
   return result;
 }
@@ -998,7 +998,7 @@ bool oxen_chain_generator::block_begin(oxen_blockchain_entry &entry, oxen_create
   cryptonote::oxen_miner_tx_context miner_tx_context;
   service_nodes::quorum pulse_quorum;
   std::vector<service_nodes::pubkey_and_sninfo> active_snode_list =
-      params.prev.service_node_state.active_service_nodes_infos();
+      params.prev.service_node_state.active_service_nodes_infos(blk.major_version);
 
   bool pulse_block_is_possible = blk.major_version >= hf::hf16_pulse && active_snode_list.size() >=
       service_nodes::PULSE_MIN_ACTIVE_NODES(blk.major_version, get_config(cryptonote::network_type::FAKECHAIN).PULSE_NETWORK_MINIMUM);
@@ -1163,7 +1163,7 @@ bool oxen_chain_generator::block_begin(oxen_blockchain_entry &entry, oxen_create
   blk.reward = block_rewards;
   entry.txs = tx_list;
   uint64_t block_reward, block_reward_unpenalized;
-  cryptonote::get_base_block_reward(entry.block_weight, params.prev.already_generated_coins, block_reward, block_reward_unpenalized, params.hf_version, height);
+  cryptonote::get_base_block_reward(cryptonote::network_type::FAKECHAIN, entry.block_weight, params.prev.already_generated_coins, block_reward, block_reward_unpenalized, params.hf_version, height);
   entry.already_generated_coins = block_reward + params.prev.already_generated_coins;
 
   // NOTE: This relies on the block hash, so must be done after
@@ -1236,7 +1236,7 @@ oxen_create_block_params oxen_chain_generator::next_block_params() const
   result.miner_acc                = first_miner_;
   result.timestamp                = prev.block.timestamp + tools::to_seconds(get_config(cryptonote::network_type::FAKECHAIN).TARGET_BLOCK_TIME);
   result.hf_version               = get_hf_version_at(next_height);
-  result.block_leader             = prev.service_node_state.get_next_block_leader();
+  result.block_leader             = prev.service_node_state.get_next_block_leader(result.hf_version);
   result.total_fee                = 0; // Request chain generator to calculate the fee
   return result;
 }
@@ -1329,7 +1329,7 @@ void test_generator::add_block(const cryptonote::block& blk, size_t txs_weight, 
 {
   const size_t block_weight = txs_weight + get_transaction_weight(blk.miner_tx);
   uint64_t block_reward, block_reward_unpenalized;
-  cryptonote::get_base_block_reward(block_weight, already_generated_coins, block_reward, block_reward_unpenalized, m_hf_version, 0);
+  cryptonote::get_base_block_reward(cryptonote::network_type::FAKECHAIN, block_weight, already_generated_coins, block_reward, block_reward_unpenalized, m_hf_version, 0);
   m_blocks_info.insert({get_block_hash(blk), block_info(blk.prev_id, already_generated_coins + block_reward, block_weight, blk)});
 }
 
@@ -1521,7 +1521,7 @@ bool test_generator::construct_block_manually(
     const std::optional<cryptonote::transaction> &miner_tx /* = transaction()*/,
     const std::vector<crypto::hash> &tx_hashes /* = std::vector<crypto::hash>()*/,
     size_t txs_weight /* = 0*/,
-    size_t miner_fee /*= 0*/)
+    uint64_t miner_fee /*= 0*/)
 {
   blk.major_version = actual_params & bf_major_ver ? major_ver : hf::hf7;
   blk.minor_version = actual_params & bf_minor_ver ? minor_ver : static_cast<uint8_t>(hf::hf7);

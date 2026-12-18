@@ -226,6 +226,26 @@ enum tx_priority {
     tx_priority_last
 };
 
+// A service node amount (a contribution, reservation, total or staking requirement) from the
+// daemon's get_service_nodes.  A daemon from HF23's release writes these as "0x" hex quantities, as
+// they can exceed 2^64; an older one (which a wallet may still be talking to) as numbers.  The
+// wallet's staking commands are for OXEN-era nodes and work in 64 bits, so an amount of 2^64 or
+// more (which only a node staked in another token can have) throws rather than truncating.
+uint64_t sn_rpc_amount(const nlohmann::json& amount);
+
+// A contributor's locked contributions from the daemon's get_service_nodes: an empty array for one
+// with none listed, as the daemon lists them only for a contributor with an OXEN address.
+const nlohmann::json& sn_locked_contributions(const nlohmann::json& contributor);
+
+// Reads a transaction from a daemon's get_transactions entry into `tx` and its hash into `tx_hash`:
+// from its whole hex (as_hex, or pruned + prunable), checking it against the entry's tx_hash if it
+// has one, or from its pruned part and prunable hash.  Returns false if the entry is unusable.
+bool get_pruned_tx(const nlohmann::json& entry, cryptonote::transaction& tx, crypto::hash& tx_hash);
+
+// The contributions of a get_service_nodes entry's `contributors` that the minimum contribution is
+// computed from: each locked contribution, and each reserved spot not yet contributed in full.
+size_t sn_existing_contributions(const nlohmann::json& contributors);
+
 class wallet_keys_unlocker;
 class wallet2 {
     friend class ::Serialization_portability_wallet_Test;

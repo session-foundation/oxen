@@ -2173,7 +2173,7 @@ Pending or Failed: "failed"|"pending",  "out", Lock, Checkpointed, Time, Amount*
             tr(USAGE_REGISTER_SERVICE_NODE),
             tr("Send <amount> to this wallet's main account and lock it as an operator stake for a "
                "new Service Node. This command is typically generated on the Service Node via the "
-               "`prepare_registration' oxend command. The optional index= and <priority> "
+               "oxend `get_service_node_registration_cmd' RPC. The optional index= and <priority> "
                "parameters work as in the `transfer' command."));
     m_cmd_binder.set_handler(
             "stake",
@@ -3380,7 +3380,10 @@ bool simple_wallet::close_wallet() {
             std::unique_lock lock{m_idle_mutex};
             m_idle_cond.notify_one();
         }
-        m_idle_thread.join();
+        // Only the interactive mode (run) starts the idle thread: a command given on the command
+        // line runs without it.
+        if (m_idle_thread.joinable())
+            m_idle_thread.join();
     }
 
     bool r = m_wallet->deinit();
@@ -3881,9 +3884,10 @@ bool simple_wallet::show_balance_unlocked(bool detailed) {
             for (auto& stake : stakes)
                 for (auto& contr : stake["contributors"])
                     if (contr["address"].get<std::string>() == my_addr) {
-                        total_staked += contr["amount"].get<uint64_t>();
+                        const auto amount = tools::sn_rpc_amount(contr["amount"]);
+                        total_staked += amount;
                         if (stake["requested_unlock_height"].get<uint64_t>() > 0)
-                            stakes_unlocking += contr["amount"].get<uint64_t>();
+                            stakes_unlocking += amount;
                     }
             success_msg_writer() << fmt::format(
                     fmt::runtime(tr("Total staked: {}, {} unlocking")),
@@ -5015,19 +5019,19 @@ bool simple_wallet::query_locked_stakes(bool print_details, bool print_key_image
         sn_entry entry;
         for (const auto& contributor : node_info["contributors"]) {
             service_node_contributor a;
-            for (const auto& contribution : contributor["locked_contributions"]) {
+            for (const auto& contribution : tools::sn_locked_contributions(contributor)) {
                 service_node_contribution b;
                 b.key_image = contribution["key_image"].get<std::string>();
                 b.amount = contribution["amount"].get<uint64_t>();
                 a.locked_contributions.push_back(std::move(b));
             }
             a.address = contributor["address"].get<std::string>();
-            a.amount = contributor["amount"].get<uint64_t>();
+            a.amount = tools::sn_rpc_amount(contributor["amount"]);
             entry.contributors.push_back(std::move(a));
         }
         entry.service_node_pubkey = node_info["service_node_pubkey"].get<std::string>();
         entry.requested_unlock_height = node_info["requested_unlock_height"].get<uint64_t>();
-        entry.staking_requirement = node_info["staking_requirement"].get<uint64_t>();
+        entry.staking_requirement = tools::sn_rpc_amount(node_info["staking_requirement"]);
         sns.push_back(std::move(entry));
     }
 
